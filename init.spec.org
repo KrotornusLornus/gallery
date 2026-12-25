@@ -1,0 +1,522 @@
+#+TITLE: Functional Specification -- Indexed Video Library and Gallery Interface
+#+DATE: 2026-12-25
+#+OPTIONS: toc:t
+
+* 1. Purpose and Scope
+
+Build a local video library system with two interfaces over one shared library:
+
+- A keyboard-driven gallery embedded in an image-gallery environment.
+- A command-line interface for batch operations, automation, and scripting.
+
+The system shall manage video metadata, thumbnails, local file locations,
+remote URLs, labels, and virtual category folders. Both interfaces shall
+operate on the same persistent library and thumbnail cache and present the
+behavior of a single cohesive product.
+
+The specification is implementation-agnostic. Any suitable storage engine,
+media processing tools, URL extraction backend, player, menu system, or host
+gallery integration may be used, provided the required behaviors are met.
+
+* 2. Storage and Data Model
+
+** 2.1 Persistent storage
+
+- Store the library index in the user's application data directory.
+- Store generated thumbnails in the user's cache directory.
+- Allow both locations to be overridden through configuration or command-line
+  options.
+- All interfaces must share the same library index and thumbnail cache.
+- Write operations must leave metadata and thumbnails consistent.
+
+** 2.2 Video record
+
+Each record must support:
+
+- A stable unique video key.
+- Optional URL.
+- Optional content fingerprint.
+- Title, extension, selected format identifier.
+- Thumbnail path and thumbnail checksum.
+- Source classification: original, frame, or manual.
+- Optional frame timestamp, duration, width, height, video codec, file size.
+- Last-updated timestamp.
+
+Records must support:
+
+- Zero or more local file locations, with one primary path and access to all
+  paths.
+- An optional virtual category folder for records without local files.
+- Zero or more labels.
+
+** 2.3 Identity and deduplication
+
+- Identify local videos by content fingerprint so identity survives renaming
+  and moving.
+- By default derive the fingerprint from: format version, file size, probed
+  video metadata (duration, width, height, codec), a hash of the first 1 MiB,
+  and a hash of the last 1 MiB when the file exceeds 1 MiB.
+- Provide an optional full-file hash mode.
+- Reuse existing records when the same fingerprint is encountered.
+- URL-based records should use extractor identity and media identifier when
+  available.
+- Manual URL records require a deterministic URL-derived key.
+- Maintain separate stable keys for local and URL records.
+
+** 2.4 File locations and missing content
+
+- A single record may reference multiple local paths.
+- Rescanning detects moved files by content and updates their paths under the
+  same record.
+- Missing local files remain indexed and must be discoverable.
+- Removing a location must not affect other locations belonging to the same
+  record unless explicitly requested.
+
+* 3. Ingestion and Thumbnail Generation
+
+** 3.1 Local video import
+
+- Accept one or more local video files.
+- Probe metadata and extract a representative frame as the thumbnail.
+- Default frame position: 10% of total duration.
+- Accept frame timestamps as seconds, HH:MM:SS, or percentage of duration.
+- Clamp frame timestamps to the valid duration.
+- Normalize thumbnails to the requested width (default 480 pixels) and format
+  (default JPEG; WebP also supported).
+- Apply thumbnail-oriented frame selection before width scaling.
+- Record local location and available video metadata.
+- Reuse an existing record when fingerprint or key matches.
+
+** 3.2 Remote URL import
+
+- Accept HTTP/HTTPS URLs.
+- Retrieve metadata and original cover image when supported.
+- Store records using extractor and media identifier when available.
+- If an original cover cannot be obtained and local content is available,
+  fall back to frame extraction.
+- Allow explicit selection of thumbnail source: original cover or video
+  frame.
+- Support importing metadata and thumbnail without downloading video content.
+- Support optional content download to a chosen destination directory with a
+  configurable maximum video height.
+- Support an extra source URL when importing a local video.
+- Support forced regeneration of thumbnails and downloaded content.
+- Support re-importing all eligible records while skipping manual records and
+  preserving behavior for records without removable content.
+- Support multiple inputs from standard input, one per line.
+- Support JSON-Lines output containing resulting records.
+
+** 3.3 Manual records
+
+- Allow creating or updating records from user-supplied metadata:
+  - URL.
+  - Title.
+  - Thumbnail: local image path or HTTP/HTTPS image URL.
+  - Optional virtual category folder.
+  - Optional existing local video file.
+- Validate URL syntax and that supplied files/folders exist and are of the
+  expected type.
+- Reject invalid thumbnail sources or missing required data.
+- Normalize manual thumbnail images to configured width and format.
+- If no thumbnail is supplied but a local video is supplied, extract a frame
+  thumbnail.
+- If an existing record matches by URL or local fingerprint, update that
+  record instead of creating a duplicate.
+- Reject cases where a supplied local file already belongs to a different
+  record than the supplied URL.
+- Manual records must never trigger automatic URL metadata extraction or
+  content download.
+- Full-library automatic re-imports must skip manual records.
+
+* 4. Command-Line Interface
+
+Provide a command-line executable exposing the following operations. Commands
+accept single or multiple inputs, emit human-readable output by default, and
+support JSON-Lines output where useful. Batch commands support standard input
+with one input per line.
+
+** 4.1 Common input rules
+
+- Inputs may resolve by URL, local video path, cached thumbnail path, or
+  video key according to command semantics.
+- Per-item errors in a batch must not prevent processing remaining valid
+  items.
+- Batch commands must return a nonzero exit status if any requested item
+  fails.
+- JSON mode must emit one JSON object per line.
+
+** 4.2 Subcommands
+
+- =import=:
+  - Inputs: URL, local video, thumbnail, or record key.
+  - Options: explicit source URL, thumbnail source (original/frame),
+    timestamp, width, format, maximum download height, download destination,
+    force refresh, re-import all, standard input, JSON.
+  - Default source selection: URL input defaults to original-cover source;
+    local input defaults to frame source.
+  - Re-import-all requires force.
+- =manual=:
+  - Options: URL, title, thumbnail, category folder, local file, width,
+    format, JSON.
+- =list=:
+  - Options: free-text query matching title, URL, or key; has-local-file;
+    has-URL; source; missing-file; inside-folder; one or more required labels;
+    no-label; limit.
+  - Human output is tab-separated; JSON output emits one record per line.
+- =assign=:
+  - Assign a virtual category folder to non-local records.
+  - Clear virtual category.
+  - Reject local records with physical paths for virtual category assignment.
+- =label=:
+  - List labels.
+  - Create, rename, delete labels.
+  - Add, remove, or toggle a label across multiple records.
+  - Label names are unique case-insensitively.
+  - Deleting a label removes all its video associations.
+- =resolve=:
+  - Map URL, thumbnail, local path, or key to local path, URL, thumbnail,
+    key, or full record.
+  - Default target: local path.
+  - Path resolution falls back to URL unless strict mode is requested.
+  - Support returning all local paths for a record.
+- =rescan=:
+  - Walk a directory, fingerprint videos, detect moves, and update paths.
+  - Options: generate missing thumbnails, full-file hashing, thumbnail width,
+    format.
+- =remove=:
+  - Remove metadata and thumbnail by default or explicitly.
+  - Remove local content files explicitly.
+  - Require explicit confirmation for removing the entire library.
+  - Support dry-run preview.
+  - Support standard input, JSON, and per-item failure reporting.
+- =pipe=:
+  - Persistent JSON-Lines request/response loop.
+  - Support import/thumbnail operations, resolve operations, and list
+    operations.
+  - Return one JSON response per request without terminating on errors.
+
+Provide hidden backward-compatible aliases for legacy thumbnail, download,
+and video-record operations.
+
+* 5. Gallery Interface
+
+** 5.1 General presentation
+
+- Provide a gallery of video thumbnails integrated into an image-gallery host.
+- Default thumbnail size: 190 pixels.
+- Thumbnail size adjusts in 20-pixel increments with a 60-pixel minimum.
+- Enable thumbnail preloading and disable redundant gallery-level caching.
+- Use a transparent gallery background.
+- Default ordering: newest first by modification time.
+- Expose status text and an information overlay.
+- Gallery, viewer, and slideshow modes must participate in relevant actions
+  and refresh after library changes.
+- Long-running actions must run in the background and report progress,
+  completion, and failure through status text, desktop notifications, and
+  gallery refreshes.
+
+** 5.2 Roots, filters, and visibility
+
+- Allow choosing a gallery root under the user's videos directory or home
+  directory.
+- Allow no root, meaning all indexed videos.
+- Required view filters:
+  - All videos.
+  - Local files.
+  - Online only (URL records without an existing local path).
+  - With URL.
+  - Unclassified/root records.
+- Support label filtering:
+  - One or more active labels; records must match all active labels.
+  - No-label filter for unlabeled records.
+- Support hidden-folder visibility:
+  - Default hidden paths include a configured hidden folder, e.g. an `xxx`
+    folder under the videos root.
+  - Additional hidden/private paths can be configured.
+  - Disabling hidden folders must clear a hidden current root.
+- Refresh the gallery automatically when visible membership changes.
+
+** 5.3 Navigation and selection
+
+- Navigate thumbnails in four directions with single-key movement.
+- Toggle marking of the current video with Space.
+- Toggle between selecting all visible videos and clearing the selection with
+  Shift+Space.
+- Do not bind Alt+Space.
+- Actions using selection should fall back to the current video when no items
+  are marked, where applicable.
+
+** 5.4 Required keyboard controls
+
+| Key                          | Required action                                     |
+|------------------------------+-----------------------------------------------------|
+| +, =, keypad +               | Increase thumbnail size by 20 pixels                |
+| -, keypad -                  | Decrease thumbnail size, minimum 60 pixels          |
+| h, j, k, l                   | Navigate left, down, up, right                      |
+| Space                        | Mark/unmark current video                           |
+| Shift+Space                  | Toggle select all / clear selection                 |
+| Enter, keypad Enter          | Play selected videos in external player            |
+| Shift+Enter                  | Play each selected video in a separate player       |
+| s                            | Scan/rescan current folder                          |
+| Alt+f                        | Pick a folder under the videos root                 |
+| Alt+Shift+f                  | Pick a folder under the home directory              |
+| Shift+/                      | Open label filter menu                              |
+| a                            | Assign/toggle labels on selected videos             |
+| Alt+a                        | Open label manager                                  |
+| Shift+i                      | Open URL import form                                |
+| Alt+i                        | Open manual import form                             |
+| Shift+u                      | Download selected videos via quality menu           |
+| i                            | Open detailed information/viewer                    |
+| Alt+t                        | Cycle overlay: names -> music -> off                |
+| m                            | Toggle background music mode                        |
+| p                            | Pause/unpause music                                 |
+| 9, 0                         | Decrease/increase volume in 5-unit steps            |
+| Shift+h, Shift+l             | Seek backward/forward 5 seconds                     |
+| Shift+Left, Shift+Right      | Previous/next music item                            |
+| Shift+p                      | Quit music playback                                 |
+| r                            | Toggle shuffle/random playback                      |
+| d                            | Hide current video for the current session          |
+| Shift+d                      | Open delete menu                                    |
+| Shift+m                      | Move videos or assign virtual categories            |
+| y                            | Copy record URL to clipboard                        |
+| Shift+y                      | Copy strict local path to clipboard                 |
+| Alt+Enter, Alt+keypad Enter  | Open record URL in browser                          |
+| Shift+w                      | Set current local video as wallpaper                |
+| Alt+s                        | Open sort menu                                      |
+| Ctrl+f                       | Open filter menu                                    |
+| Alt+h                        | Toggle hidden folders                               |
+| Shift+e                      | Export URL metadata                                 |
+| Mouse left click             | Disabled in gallery                                 |
+
+- Key =t= must remain unbound; =i= opens detailed information.
+
+** 5.5 Sorting
+
+Provide sorting by:
+
+- Newest first or oldest first by modification time.
+- Name ascending or descending.
+- Size largest first or smallest first.
+
+Preserve the current gallery item when possible and display the active sort
+in status text.
+
+** 5.6 Overlays and details
+
+- Overlay modes cycle in order: names, music, off.
+- Gallery overlay shows current video title/info or active music information.
+- Detailed information opens a viewer showing formatted metadata.
+- Opening details must make the overlay visible and initialize the viewer
+  with the current item when necessary.
+
+** 5.7 URL import form
+
+- Open a floating editor for multiline input.
+- Ignore blank lines and comments beginning with `#`.
+- Accept one URL per line.
+- Normalize URLs where possible, including removing irrelevant playlist
+  parameters while preserving video identity.
+- Submit all URLs for background import without downloading video content.
+- Use a default maximum height parameter of 480 pixels for this path.
+- Refresh the gallery and report imported/failed counts.
+- Cancellation or empty input must not modify the library.
+
+** 5.8 Manual import form
+
+- Open a floating editor with `key=value` syntax.
+- Supported keys: `url`, `title`, `thumbnail`, `folder`, `file`.
+- Accept comments starting with `#`.
+- Treat `thumb` as an alias for `thumbnail`; `path` and `local` as aliases
+  for `file`.
+- Require a URL or local file.
+- Validate that any supplied folder exists.
+- Submit through manual record creation/update, refresh gallery thumbnails,
+  and report success or failure.
+- Cancellation and validation failures must leave the library unchanged.
+
+** 5.9 Download behavior
+
+- Trigger downloads for selected videos from gallery, viewer, or slideshow.
+- Quality menu order:
+  1. 480p (default and first option).
+  2. Best/no height cap.
+  3. 2160p.
+  4. 1080p.
+  5. 720p.
+  6. 360p.
+  7. 240p.
+- Route online records assigned to virtual category folders into those
+  folders.
+- If uncategorized items are selected, prompt for a destination folder.
+- Use the default download directory or videos root when applicable.
+- Force-download content for selected records.
+- Run downloads in the background, refresh the gallery, and report counts and
+  destination(s) in status notifications.
+
+** 5.10 Labels in the gallery
+
+- Label filter menu provides:
+  - All labels (clear filter).
+  - No label.
+  - Individual labels, multi-selectable; selecting active label removes it.
+- Label assignment toggles one label across all selected videos, showing
+  added, removed, unchanged, and failed counts.
+- Label manager supports create, rename, delete through prompts.
+- Renaming an active filter label preserves the filter under the new name.
+- Deleting a label removes it from records and active filters.
+- All label changes refresh the gallery.
+
+** 5.11 Playback and music mode
+
+- Enter plays selected videos in the external video player.
+- Shift+Enter plays each selected video in its own player instance.
+- Online targets must be capped by a configurable maximum playback height
+  (default 720 pixels; disable if zero or invalid).
+- Music mode starts or reuses a headless audio player playlist controlled
+  through a private inter-process control channel.
+- Music controls must support pause, volume +/-5, seek +/-5 seconds,
+  previous/next track, quit, and shuffle toggle.
+- Overlay shows current music line and refreshes after track changes and when
+  entering/leaving music mode.
+- Handle multiple player instances and stale/unavailable control sockets
+  gracefully.
+
+** 5.12 Move behavior
+
+- Shift+m operates on selected local videos and non-local records.
+- Prompt for a destination folder.
+- Local videos are moved into the destination without overwriting existing
+  files; rescan destination to update paths.
+- Non-local records are assigned the destination as a virtual category, or
+  cleared when the destination is the videos root.
+- Report moved, assigned, already-there, failed, and index-update failures.
+- Refresh gallery after changes and preserve accurate status output.
+
+** 5.13 Hide and delete behavior
+
+- d removes the current thumbnail from view for the current session only and
+  advances selection.
+- Shift+d offers:
+  - Delete everything: record, thumbnail, and local video file.
+  - Delete metadata and thumbnail only.
+  - Delete content file only.
+  - Cancel.
+- Deletion runs in background, refreshes gallery, and reports success or
+  failure.
+
+** 5.14 Clipboard, browser, and wallpaper
+
+- y copies current record URL to clipboard.
+- Shift+y copies the strict local path; report when no local path exists.
+- Alt+Enter opens the record URL in a browser:
+  - Prefer an already-running supported browser process.
+  - Otherwise choose the first available supported browser.
+  - Fall back to the desktop's default URL opener.
+  - Use a private/incognito window when the current record belongs to a
+    configured private path.
+  - Report missing URL, missing browser, and successful launch with browser
+    name.
+- Shift+w sets the current strictly resolved local video as desktop wallpaper
+  using an external video wallpaper renderer; report error when no local path
+  exists.
+
+** 5.15 Export
+
+- Shift+e exports metadata for all URL-backed records to JSON at a configured
+  export path. The default export directory is a user-configured
+  synchronization folder under the home directory.
+- Export fields: video_key, url, title, ext, format_id, duration, width,
+  height, size, source, path, updated_at.
+- Create the export directory if missing and write atomically via a temporary
+  file followed by rename.
+- Run in background and report destination on success or failure details on
+  error.
+
+** 5.16 Pickers, prompts, notifications
+
+- Selection menus and prompts use a dedicated top-anchored configuration with
+  an 8-pixel vertical margin.
+- Menu cancellation must have no side effects.
+- Folder pickers list visible subdirectories and an option for all videos;
+  hidden directories are excluded unless hidden mode is enabled.
+- Multiline forms open in a large floating editor window (approximately
+  900x600).
+- Background job success/failure must emit a desktop notification with a
+  concise title and detail, and update gallery status.
+
+* 6. Configuration
+
+The system must support configuration/environment overrides for:
+
+| Setting                         | Requirement                                |
+|---------------------------------+--------------------------------------------|
+| Data directory                  | Library index location                     |
+| Cache directory                 | Thumbnail cache location                   |
+| Default thumbnail cache path    | Per-user cache directory                   |
+| Initial gallery root            | Starting gallery folder                    |
+| Maximum online playback height  | Default 720 pixels                         |
+| Download directory              | Default `~/Videos`                         |
+| Private-browser paths           | Colon-separated extra path list            |
+| Export directory                | User-configured synchronization folder     |
+| Editor preference               | `VISUAL`, then `EDITOR`, fallback `vi`     |
+
+Defaults:
+
+- Videos root: `~/Videos`.
+- Hidden folder: `xxx` under videos root.
+- Private-browser paths: `xxx` under videos root plus configured extras.
+- Thumbnail width: 480 pixels.
+- Thumbnail format: JPEG.
+- Gallery URL-form max height: 480 pixels.
+- Gallery thumbnail size: 190 pixels.
+- Gallery thumbnail minimum: 60 pixels.
+
+Paths must be normalized and safely quoted when constructing shell commands.
+
+* 7. Error Handling and Reliability
+
+- Invalid URLs, missing files/directories, invalid image sources, invalid
+  timestamps, unsupported inputs, missing external tools, extraction failures,
+  and download failures must produce clear errors.
+- A failed item in a batch must not stop remaining items; report per-item
+  failure and exit nonzero.
+- Cancellation of menus, prompts, or forms must not mutate state.
+- Visible state changes must refresh the gallery.
+- File moves must not overwrite existing destination files.
+- Prevent duplicate records for matching fingerprint or URL.
+- Manual records must not be reprocessed by automatic full-library re-import.
+- Missing thumbnails must regenerate when explicitly requested.
+- Empty libraries and empty filtered views must show clear status without
+  crashing.
+
+* 8. Acceptance Scenarios
+
+1. Import a local video; a normalized frame thumbnail is generated at the
+   requested time/width/format; renaming or moving the file and rescanning
+   resolves to the same record.
+2. Import a remote URL; metadata and cover thumbnail are stored; optional
+   download saves content under a height cap and updates the same record.
+3. Create a manual URL record with a local thumbnail; no URL extraction runs;
+   full-library re-import leaves the manual record untouched.
+4. In gallery, Shift+Space selects all visible videos and pressing it again
+   clears selection; Alt+Space has no behavior.
+5. Filter by local/online/URL/unclassified/labels/hidden states and sort by
+   date/name/size while preserving current item.
+6. Download selected videos at 480p into virtual category folders;
+   uncategorized items prompt for destination; background status and counts
+   report results.
+7. Assign/toggle labels on multiple videos, rename an active label filter,
+   delete a label; gallery and filters update correctly.
+8. Move local videos and assign non-local records to a destination; local
+   moved files remain indexed under the same records.
+9. Alt+Enter opens the correct browser, using private mode for private paths;
+   y and Shift+y copy URL and path correctly.
+10. Shift+w sets a local video as wallpaper; non-local records report error.
+11. Metadata-only, content-only, and full deletion produce expected record,
+    thumbnail, and file outcomes.
+12. Export produces valid JSON with required fields in the configured export
+    path.
+13. Music mode supports pause, volume, seek, next/previous, random toggle,
+    quit, and live overlay updates.
+14. CLI works in text, JSON, stdin, dry-run, and persistent JSON-Lines modes
+    with correct exit codes and per-item error reporting.
