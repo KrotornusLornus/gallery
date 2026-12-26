@@ -11,6 +11,35 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn parse_folder_path(raw: &str) -> std::result::Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('~') {
+        return Err("folder must be relative to the videos root");
+    }
+    if trimmed.contains('\0') {
+        return Err("invalid folder path");
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("folder cannot contain ..");
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("/")))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Location {
     pub path: String,
@@ -204,7 +233,43 @@ impl Library {
         Ok(owner)
     }
 
+    pub fn find_video_by_fingerprint(&self, fingerprint: &str) -> Result<Option<Video>> {
+        let sql = format!(
+            "SELECT {VIDEO_COLUMNS} FROM videos WHERE fingerprint = ?1 \
+             ORDER BY (url IS NOT NULL) DESC, (key LIKE 'online:%') DESC, updated_at DESC LIMIT 1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let video = stmt
+            .query_row(params![fingerprint], row_to_video)
+            .optional()?;
+        match video {
+            Some(video) => Ok(Some(self.attach_locations(video)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn find_video_by_url(&self, url: &str) -> Result<Option<Video>> {
+        let sql = format!(
+            "SELECT {VIDEO_COLUMNS} FROM videos WHERE url = ?1 \
+             ORDER BY (key LIKE 'online:%') DESC, updated_at DESC LIMIT 1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let video = stmt.query_row(params![url], row_to_video).optional()?;
+        match video {
+            Some(video) => Ok(Some(self.attach_locations(video)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn insert_video(&mut self, video: &Video, primary_path: &str) -> Result<()> {
+        self.insert_video_record(video, Some(primary_path))
+    }
+
+    pub fn insert_video_without_path(&mut self, video: &Video) -> Result<()> {
+        self.insert_video_record(video, None)
+    }
+
+    fn insert_video_record(&mut self, video: &Video, primary_path: Option<&str>) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO videos (key, url, fingerprint, title, ext, format_id, thumb_path, \
@@ -231,10 +296,72 @@ impl Library {
                 video.folder,
             ],
         )?;
-        tx.execute(
-            "INSERT INTO locations (video_key, path, is_primary) VALUES (?1, ?2, 1)",
-            params![video.key, primary_path],
+        if let Some(primary_path) = primary_path {
+            tx.execute(
+                "INSERT INTO locations (video_key, path, is_primary) VALUES (?1, ?2, 1)",
+                params![video.key, primary_path],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn merge_local_record_into(&mut self, target_key: &str, source_key: &str) -> Result<()> {
+        if target_key == source_key {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let source: Option<Option<String>> = tx
+            .query_row(
+                "SELECT url FROM videos WHERE key = ?1",
+                params![source_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(source_url) = source else {
+            bail!("source record not found: {source_key}");
+        };
+        if source_url.is_some() {
+            bail!("cannot merge online record {source_key} into {target_key}");
+        }
+        let target_exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM videos WHERE key = ?1",
+            params![target_key],
+            |row| row.get(0),
         )?;
+        if target_exists == 0 {
+            bail!("target record not found: {target_key}");
+        }
+        let target_has_primary: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM locations WHERE video_key = ?1 AND is_primary = 1",
+            params![target_key],
+            |row| row.get(0),
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT path, is_primary FROM locations WHERE video_key = ?1 \
+             ORDER BY is_primary DESC, path ASC",
+        )?;
+        let rows = stmt.query_map(params![source_key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })?;
+        let source_locations = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        tx.execute(
+            "DELETE FROM locations WHERE video_key = ?1",
+            params![source_key],
+        )?;
+        let mut assigned_primary = target_has_primary > 0;
+        for (path, was_primary) in source_locations {
+            let primary = !assigned_primary && was_primary;
+            if !assigned_primary && primary {
+                assigned_primary = true;
+            }
+            tx.execute(
+                "INSERT INTO locations (video_key, path, is_primary) VALUES (?1, ?2, ?3)",
+                params![target_key, path, primary as i64],
+            )?;
+        }
+        tx.execute("DELETE FROM videos WHERE key = ?1", params![source_key])?;
         tx.commit()?;
         Ok(())
     }
@@ -268,6 +395,49 @@ impl Library {
         if changed == 0 {
             bail!("record not found: {}", video.key);
         }
+        Ok(())
+    }
+
+    pub fn set_video_folder(
+        &mut self,
+        key: &str,
+        folder: Option<&str>,
+        updated_at: i64,
+    ) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE videos SET folder = ?2, updated_at = ?3 WHERE key = ?1",
+            params![key, folder, updated_at],
+        )?;
+        if changed == 0 {
+            bail!("record not found: {key}");
+        }
+        Ok(())
+    }
+
+    pub fn relocate_video_location(
+        &mut self,
+        key: &str,
+        old_path: &str,
+        new_path: &str,
+        folder: Option<&str>,
+        updated_at: i64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE locations SET path = ?3 WHERE video_key = ?1 AND path = ?2",
+            params![key, old_path, new_path],
+        )?;
+        if changed == 0 {
+            bail!("location not found for {key}: {old_path}");
+        }
+        let changed = tx.execute(
+            "UPDATE videos SET folder = ?2, updated_at = ?3 WHERE key = ?1",
+            params![key, folder, updated_at],
+        )?;
+        if changed == 0 {
+            bail!("record not found: {key}");
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -387,4 +557,22 @@ fn row_to_video(row: &Row<'_>) -> rusqlite::Result<Video> {
         folder: row.get(16)?,
         locations: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_relative_folder_paths() {
+        assert_eq!(parse_folder_path("  ").unwrap(), None);
+        assert_eq!(parse_folder_path("./").unwrap(), None);
+        assert_eq!(
+            parse_folder_path(" Tutorials\\Rust/./intro/ ").unwrap(),
+            Some("Tutorials/Rust/intro".to_string())
+        );
+        assert!(parse_folder_path("/tmp/videos").is_err());
+        assert!(parse_folder_path("~/Videos").is_err());
+        assert!(parse_folder_path("Tutorials/../escape").is_err());
+    }
 }

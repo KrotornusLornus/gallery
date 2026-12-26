@@ -407,6 +407,75 @@ pub fn generate_thumbnail(
     ))
 }
 
+pub fn normalize_thumbnail_image(
+    source: &Path,
+    thumbs_dir: &Path,
+    key: &str,
+    width: u32,
+    format: ThumbFormat,
+) -> Result<Thumbnail> {
+    fs::create_dir_all(thumbs_dir)
+        .with_context(|| format!("create thumbnail directory {}", thumbs_dir.display()))?;
+    let base = sanitize_key(key);
+    let filename = format!("{base}.{}", format.ext());
+    let final_path = thumbs_dir.join(&filename);
+    let tmp_name = format!(
+        ".{base}.{}.{}.tmp.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        format.ext()
+    );
+    let tmp_path = thumbs_dir.join(&tmp_name);
+    let _ = fs::remove_file(&tmp_path);
+
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(source)
+        .args(["-frames:v", "1", "-vf"])
+        .arg(format!("scale={}:-2", width.max(2)));
+    match format {
+        ThumbFormat::Jpeg => {
+            command.args(["-q:v", "3"]);
+        }
+        ThumbFormat::Webp => {
+            command.args(["-c:v", "libwebp", "-quality", "80"]);
+        }
+    }
+    command.arg(&tmp_path);
+
+    let output = command
+        .output()
+        .context("failed to run ffmpeg (is ffmpeg installed?)")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = fs::remove_file(&tmp_path);
+        bail!(
+            "ffmpeg thumbnail normalization failed for {}: {}",
+            source.display(),
+            stderr.trim()
+        );
+    }
+    let produced = fs::metadata(&tmp_path)
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false);
+    if !produced {
+        let _ = fs::remove_file(&tmp_path);
+        bail!(
+            "ffmpeg produced no normalized thumbnail for {}",
+            source.display()
+        );
+    }
+    fs::rename(&tmp_path, &final_path)
+        .with_context(|| format!("move thumbnail to {}", final_path.display()))?;
+    let bytes = fs::read(&final_path)
+        .with_context(|| format!("read thumbnail {}", final_path.display()))?;
+    Ok(Thumbnail {
+        filename,
+        checksum: sha256_hex(&bytes),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

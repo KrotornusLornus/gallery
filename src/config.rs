@@ -10,6 +10,7 @@ pub struct Config {
     pub videos_root: PathBuf,
     pub thumb_width: u32,
     pub thumb_size: u16,
+    pub max_playback_height: u32,
     pub min_thumb_size: u16,
     pub thumb_step: u16,
 }
@@ -28,6 +29,7 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("Videos"));
         let thumb_width = env_parse("GALLERY_THUMB_WIDTH").unwrap_or(480).max(16);
         let thumb_size = env_parse("GALLERY_THUMB_SIZE").unwrap_or(190).max(60);
+        let max_playback_height = env_parse("GALLERY_MAX_PLAYBACK_HEIGHT").unwrap_or(720);
 
         Self {
             data_dir,
@@ -35,6 +37,7 @@ impl Config {
             videos_root,
             thumb_width,
             thumb_size,
+            max_playback_height,
             min_thumb_size: 60,
             thumb_step: 20,
         }

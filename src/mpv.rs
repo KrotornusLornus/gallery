@@ -45,6 +45,7 @@ pub struct MpvIpc {
     stream: UnixStream,
     buffer: Vec<u8>,
     state: MpvState,
+    pending_playlist: Option<Vec<String>>,
 }
 
 impl MpvIpc {
@@ -56,6 +57,7 @@ impl MpvIpc {
             stream,
             buffer: Vec::new(),
             state: MpvState::default(),
+            pending_playlist: None,
         };
         ipc.start_observing()?;
         Ok(ipc)
@@ -171,7 +173,35 @@ impl MpvIpc {
             return Ok(self.apply_property(name, data));
         }
         if let Some(request_id) = value.get("request_id").and_then(Value::as_i64) {
-            if value.get("error").and_then(Value::as_str) == Some("success") {
+            let success = value.get("error").and_then(Value::as_str) == Some("success");
+            if request_id == 200 {
+                if !success {
+                    let message = value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    bail!("mpv playlist query failed: {message}");
+                }
+                let playlist = value
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|entry| {
+                                entry
+                                    .get("filename")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| entry.as_str())
+                                    .map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.pending_playlist = Some(playlist);
+                return Ok(true);
+            }
+            if success {
                 let name = match request_id {
                     101 => Some("pause"),
                     102 => Some("idle-active"),
@@ -188,6 +218,22 @@ impl MpvIpc {
             }
         }
         Ok(false)
+    }
+
+    pub fn fetch_playlist(&mut self) -> Result<Vec<String>> {
+        self.pending_playlist = None;
+        self.send_request(200, json!(["get_property", "playlist"]))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            self.poll()?;
+            if let Some(playlist) = self.pending_playlist.take() {
+                return Ok(playlist);
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out querying mpv playlist");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn apply_property(&mut self, name: Option<&str>, data: Option<&Value>) -> bool {
@@ -330,6 +376,10 @@ impl MpvIpc {
         self.send_command(json!(["seek", seconds, "relative"]))
     }
 
+    pub fn set_ytdl_format(&mut self, format: &str) -> Result<()> {
+        self.send_command(json!(["set_property", "ytdl-format", format]))
+    }
+
     pub fn quit(&mut self) -> Result<()> {
         self.send_command(json!(["quit"]))
     }
@@ -360,19 +410,26 @@ pub fn socket_path() -> PathBuf {
     dir.join(format!("gallery-mpv-{safe_user}.sock"))
 }
 
-pub fn spawn_idle(socket: &Path) -> Result<Child> {
+pub fn spawn_idle(socket: &Path, ytdl_format: Option<&str>) -> Result<Child> {
     if let Some(parent) = socket.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create mpv socket directory {}", parent.display()))?;
     }
     let _ = fs::remove_file(socket);
-    Command::new("mpv")
+    let mut command = Command::new("mpv");
+    command
         .arg("--no-terminal")
         .arg("--no-video")
         .arg("--force-window=no")
         .arg("--idle=yes")
         .arg("--really-quiet")
-        .arg(format!("--input-ipc-server={}", socket.display()))
+        .arg(format!("--input-ipc-server={}", socket.display()));
+    if let Some(format) = ytdl_format {
+        command
+            .arg("--ytdl=yes")
+            .arg(format!("--ytdl-format={format}"));
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

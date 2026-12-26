@@ -48,6 +48,31 @@ pub fn import_local_file_with(
     path: &Path,
     mode: FingerprintMode,
 ) -> Result<ImportOutcome> {
+    import_local_file_core(library, config, path, mode, None)
+}
+
+pub fn import_local_file_for_record(
+    library: &mut Library,
+    config: &Config,
+    path: &Path,
+    record_key: &str,
+) -> Result<ImportOutcome> {
+    import_local_file_core(
+        library,
+        config,
+        path,
+        FingerprintMode::HeadTail,
+        Some(record_key),
+    )
+}
+
+fn import_local_file_core(
+    library: &mut Library,
+    config: &Config,
+    path: &Path,
+    mode: FingerprintMode,
+    target_key: Option<&str>,
+) -> Result<ImportOutcome> {
     let canonical = fs::canonicalize(path)
         .with_context(|| format!("cannot access video {}", path.display()))?;
     let metadata = fs::metadata(&canonical)?;
@@ -59,16 +84,38 @@ pub fn import_local_file_with(
 
     let info = media::probe(&canonical)?;
     let fingerprint = media::fingerprint(&canonical, &info, size, mode)?;
-    let key = format!("local:{fingerprint}");
+    let local_key = format!("local:{fingerprint}");
     let now = now_unix();
 
-    if let Some(owner) = library.location_owner(&path_text)? {
-        if owner != key {
-            bail!(
-                "path already belongs to a different record: {}",
-                canonical.display()
-            );
+    let owner = library.location_owner(&path_text)?;
+    let key = if let Some(target) = target_key {
+        if let Some(owner) = owner.as_deref() {
+            if owner != target {
+                let local_only = library
+                    .get_video(owner)?
+                    .map(|video| video.url.is_none())
+                    .unwrap_or(false);
+                if local_only {
+                    library.merge_local_record_into(target, owner)?;
+                } else {
+                    bail!(
+                        "path already belongs to a different record: {}",
+                        canonical.display()
+                    );
+                }
+            }
         }
+        target.to_string()
+    } else if let Some(owner) = owner {
+        owner
+    } else if let Some(existing) = library.find_video_by_fingerprint(&fingerprint)? {
+        existing.key
+    } else {
+        local_key
+    };
+
+    if target_key.is_some() && library.get_video(&key)?.is_none() {
+        bail!("target record not found: {key}");
     }
 
     let extension = canonical
@@ -369,6 +416,7 @@ mod tests {
             videos_root: videos_root.clone(),
             thumb_width: 160,
             thumb_size: 190,
+            max_playback_height: 720,
             min_thumb_size: 60,
             thumb_step: 20,
         };
