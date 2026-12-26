@@ -15,6 +15,9 @@ pub struct MpvState {
     pub path: Option<String>,
     pub playlist_pos: i64,
     pub playlist_count: i64,
+    pub time_pos: Option<f64>,
+    pub duration: Option<f64>,
+    pub volume: Option<f64>,
 }
 
 impl Default for MpvState {
@@ -25,6 +28,9 @@ impl Default for MpvState {
             path: None,
             playlist_pos: -1,
             playlist_count: 0,
+            time_pos: None,
+            duration: None,
+            volume: None,
         }
     }
 }
@@ -62,6 +68,9 @@ impl MpvIpc {
             (3, "path"),
             (4, "playlist-pos"),
             (5, "playlist-count"),
+            (6, "time-pos"),
+            (7, "duration"),
+            (8, "volume"),
         ] {
             self.send_command(json!(["observe_property", id, name]))?;
         }
@@ -71,6 +80,9 @@ impl MpvIpc {
             (103, "path"),
             (104, "playlist-pos"),
             (105, "playlist-count"),
+            (106, "time-pos"),
+            (107, "duration"),
+            (108, "volume"),
         ] {
             self.send_request(request_id, json!(["get_property", name]))?;
         }
@@ -166,6 +178,9 @@ impl MpvIpc {
                     103 => Some("path"),
                     104 => Some("playlist-pos"),
                     105 => Some("playlist-count"),
+                    106 => Some("time-pos"),
+                    107 => Some("duration"),
+                    108 => Some("volume"),
                     _ => None,
                 };
                 let data = value.get("data");
@@ -232,6 +247,33 @@ impl MpvIpc {
                     true
                 }
             }
+            Some("time-pos") => {
+                let value = data.and_then(Value::as_f64);
+                if self.state.time_pos == value {
+                    false
+                } else {
+                    self.state.time_pos = value;
+                    true
+                }
+            }
+            Some("duration") => {
+                let value = data.and_then(Value::as_f64);
+                if self.state.duration == value {
+                    false
+                } else {
+                    self.state.duration = value;
+                    true
+                }
+            }
+            Some("volume") => {
+                let value = data.and_then(Value::as_f64);
+                if self.state.volume == value {
+                    false
+                } else {
+                    self.state.volume = value;
+                    true
+                }
+            }
             _ => false,
         }
     }
@@ -286,6 +328,10 @@ impl MpvIpc {
 
     pub fn seek_relative(&mut self, seconds: f64) -> Result<()> {
         self.send_command(json!(["seek", seconds, "relative"]))
+    }
+
+    pub fn quit(&mut self) -> Result<()> {
+        self.send_command(json!(["quit"]))
     }
 }
 

@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const TOP_HEIGHT: u16 = 1;
@@ -47,6 +48,43 @@ struct MusicSession {
     ipc: MpvIpc,
     child: Option<Child>,
     keys_by_path: HashMap<String, String>,
+    titles_by_path: HashMap<String, String>,
+    queue: Vec<String>,
+}
+
+impl MusicSession {
+    fn key_for_path(&self, path: &str) -> Option<&String> {
+        if let Some(key) = self.keys_by_path.get(path) {
+            return Some(key);
+        }
+        let normalized = normalize_local_path(path);
+        self.keys_by_path.get(&normalized)
+    }
+
+    fn title_for_path(&self, path: &str) -> Option<&String> {
+        if let Some(title) = self.titles_by_path.get(path) {
+            return Some(title);
+        }
+        let normalized = normalize_local_path(path);
+        self.titles_by_path.get(&normalized)
+    }
+
+    fn display_path(&self) -> Option<&str> {
+        self.ipc
+            .state()
+            .path
+            .as_deref()
+            .or_else(|| self.queue.first().map(String::as_str))
+    }
+
+    fn display_key(&self) -> Option<&String> {
+        self.display_path().and_then(|path| self.key_for_path(path))
+    }
+
+    fn display_title(&self) -> Option<&String> {
+        self.display_path()
+            .and_then(|path| self.title_for_path(path))
+    }
 }
 
 struct GridMetrics {
@@ -106,7 +144,7 @@ fn run_loop(
 ) -> Result<()> {
     let mut app = App::new(config, library, picker)?;
     if app.items.is_empty() {
-        app.scan();
+        app.start_scan();
     }
     app.needs_clear = true;
 
@@ -144,6 +182,9 @@ fn run_loop(
         if app.poll_music() {
             dirty = true;
         }
+        if app.poll_scan() {
+            dirty = true;
+        }
         if app.should_quit {
             break;
         }
@@ -165,7 +206,8 @@ struct App {
     show_help: bool,
     search_open: bool,
     search_input: String,
-    search_prev_query: String,
+    folder_index: usize,
+    folders: Vec<String>,
     query: String,
     total_visible: usize,
     thumb_size: u16,
@@ -174,6 +216,8 @@ struct App {
     players: Vec<Player>,
     music: Option<MusicSession>,
     music_mode: bool,
+    music_big_view: bool,
+    scan_rx: Option<Receiver<std::result::Result<import::ScanSummary, String>>>,
     status: String,
     needs_clear: bool,
     should_quit: bool,
@@ -196,7 +240,8 @@ impl App {
             show_help: false,
             search_open: false,
             search_input: String::new(),
-            search_prev_query: String::new(),
+            folder_index: 0,
+            folders: Vec::new(),
             query: String::new(),
             total_visible: 0,
             thumb_size,
@@ -205,6 +250,8 @@ impl App {
             players: Vec::new(),
             music: None,
             music_mode: false,
+            music_big_view: false,
+            scan_rx: None,
             status: String::new(),
             needs_clear: false,
             should_quit: false,
@@ -222,19 +269,23 @@ impl App {
             .map(|video| video.key.clone())
             .collect();
         self.total_visible = available.len();
+        let videos_root = std::fs::canonicalize(&self.config.videos_root)
+            .unwrap_or_else(|_| self.config.videos_root.clone());
+        let mut folder_set = HashSet::new();
+        for video in videos.iter().filter(|video| available.contains(&video.key)) {
+            for folder in video_folders(video, &videos_root) {
+                add_folder_ancestors(&folder, &mut folder_set);
+            }
+        }
+        self.folders = folder_set.into_iter().collect();
+        self.folders.sort_by_key(|folder| folder.to_lowercase());
         let mut items: Vec<Video> = videos
             .into_iter()
             .filter(|video| available.contains(&video.key))
             .collect();
-        let tokens: Vec<String> = self
-            .query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        if !tokens.is_empty() {
-            let videos_root = std::fs::canonicalize(&self.config.videos_root)
-                .unwrap_or_else(|_| self.config.videos_root.clone());
-            items.retain(|video| video_folder_matches(video, &tokens, &videos_root));
+        let folder_filter = self.query.trim();
+        if !folder_filter.is_empty() {
+            items.retain(|video| video_in_folder(video, folder_filter, &videos_root));
         }
         self.items = items;
         self.marked.retain(|key| available.contains(key));
@@ -252,19 +303,52 @@ impl App {
         Ok(())
     }
 
-    fn scan(&mut self) {
-        let root = self.config.videos_root.clone();
+    fn start_scan(&mut self) {
+        if self.scan_rx.is_some() {
+            self.status = "Scan already running".to_string();
+            return;
+        }
+        let config = self.config.clone();
+        self.status = format!("Scanning {}...", config.videos_root.display());
         self.failed_thumbs.clear();
-        match import::scan_folder(&mut self.lib, &self.config, &root) {
-            Ok(summary) => {
-                self.status = import::format_scan_summary(&summary);
-                self.needs_clear = true;
-                if let Err(error) = self.refresh() {
-                    self.status = format!("Refresh failed: {error:#}");
+        let (sender, receiver) = mpsc::channel();
+        self.scan_rx = Some(receiver);
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<import::ScanSummary> {
+                let mut library = Library::open(&config.db_path())?;
+                import::scan_folder(&mut library, &config, &config.videos_root)
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+    }
+
+    fn poll_scan(&mut self) -> bool {
+        let Some(receiver) = self.scan_rx.as_ref() else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.scan_rx = None;
+                match result {
+                    Ok(summary) => {
+                        self.status = import::format_scan_summary(&summary);
+                        self.needs_clear = true;
+                        if let Err(error) = self.refresh() {
+                            self.status = format!("Refresh failed: {error:#}");
+                        }
+                    }
+                    Err(error) => {
+                        self.status = format!("Scan failed: {}", first_line(&error));
+                    }
                 }
+                true
             }
-            Err(error) => {
-                self.status = format!("Scan failed: {}", first_line(&format!("{error:#}")));
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                self.status = "Scan failed: worker disconnected".to_string();
+                true
             }
         }
     }
@@ -338,75 +422,91 @@ impl App {
     }
 
     fn prepare_visible(&mut self, area: Rect) {
+        let metrics = self.metrics(area);
+        if self.music_mode && self.music_big_view {
+            let key = self
+                .music
+                .as_ref()
+                .and_then(|session| session.display_key())
+                .cloned();
+            if let Some(key) = key {
+                if let Ok(Some(video)) = self.lib.get_video(&key) {
+                    self.ensure_cached_thumbnail(&key, video);
+                }
+            }
+        }
         if self.items.is_empty() {
             return;
         }
-        let metrics = self.metrics(area);
         let start = self.top_row.saturating_mul(metrics.cols);
         let end = start
             .saturating_add(metrics.cols.saturating_mul(metrics.rows))
             .min(self.items.len());
         for index in start..end {
             let key = self.items[index].key.clone();
-            if self.failed_thumbs.contains(&key) {
-                continue;
+            let video = self.items[index].clone();
+            if let Some(updated) = self.ensure_cached_thumbnail(&key, video) {
+                self.items[index] = updated;
             }
-            let current_checksum = self.items[index].thumb_checksum.clone();
-            if self
-                .thumbs
-                .get(&key)
-                .is_some_and(|cached| cached.checksum == current_checksum)
-            {
-                continue;
-            }
+        }
+    }
 
-            let mut video = self.items[index].clone();
-            let thumb_present = video
-                .thumb_path
-                .as_deref()
-                .map(|name| self.config.thumb_file(name).is_file())
-                .unwrap_or(false);
-            if !thumb_present {
-                match import::ensure_thumbnail(&mut self.lib, &self.config, &video) {
-                    Ok(Some(updated)) => {
-                        video = updated.clone();
-                        self.items[index] = updated;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.failed_thumbs.insert(key);
-                        self.status = format!(
-                            "Thumbnail failed for {}: {}",
-                            video.display_title(),
-                            first_line(&format!("{error:#}"))
-                        );
-                        continue;
-                    }
-                }
-            }
+    fn ensure_cached_thumbnail(&mut self, key: &str, mut video: Video) -> Option<Video> {
+        if self.failed_thumbs.contains(key) {
+            return None;
+        }
+        let current_checksum = video.thumb_checksum.clone();
+        if self
+            .thumbs
+            .get(key)
+            .is_some_and(|cached| cached.checksum == current_checksum)
+        {
+            return None;
+        }
 
-            let Some(name) = video.thumb_path.clone() else {
-                self.failed_thumbs.insert(key);
-                continue;
-            };
-            let path = self.config.thumb_file(&name);
-            let checksum = video.thumb_checksum.clone();
-            match load_thumbnail(&self.picker, &path) {
-                Ok((proto, aspect)) => {
-                    self.thumbs.insert(
-                        key,
-                        CachedThumb {
-                            checksum,
-                            proto,
-                            aspect,
-                        },
-                    );
-                }
+        let thumb_present = video
+            .thumb_path
+            .as_deref()
+            .map(|name| self.config.thumb_file(name).is_file())
+            .unwrap_or(false);
+        if !thumb_present {
+            match import::ensure_thumbnail(&mut self.lib, &self.config, &video) {
+                Ok(Some(updated)) => video = updated,
+                Ok(None) => {}
                 Err(error) => {
-                    self.status =
-                        format!("Thumbnail failed for {}: {error}", video.display_title());
-                    self.failed_thumbs.insert(key);
+                    self.failed_thumbs.insert(key.to_string());
+                    self.status = format!(
+                        "Thumbnail failed for {}: {}",
+                        video.display_title(),
+                        first_line(&format!("{error:#}"))
+                    );
+                    return None;
                 }
+            }
+        }
+
+        let Some(name) = video.thumb_path.clone() else {
+            self.failed_thumbs.insert(key.to_string());
+            return None;
+        };
+        let path = self.config.thumb_file(&name);
+        let checksum = video.thumb_checksum.clone();
+        match load_thumbnail(&self.picker, &path) {
+            Ok((proto, aspect)) => {
+                self.thumbs.insert(
+                    key.to_string(),
+                    CachedThumb {
+                        checksum,
+                        proto,
+                        aspect,
+                    },
+                );
+                Some(video)
+            }
+            Err(error) => {
+                self.status = format!("Thumbnail failed for {}: {error}", video.display_title());
+                self.failed_thumbs.insert(key.to_string());
+                None
             }
         }
     }
@@ -414,7 +514,11 @@ impl App {
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
         self.draw_top(frame, area);
-        self.draw_gallery(frame, area);
+        if self.music_mode && self.music_big_view {
+            self.draw_music_view(frame, area);
+        } else {
+            self.draw_gallery(frame, area);
+        }
         self.draw_bottom(frame, area);
         if self.show_info {
             self.draw_info(frame, area);
@@ -435,9 +539,7 @@ impl App {
                     self.config.videos_root.display()
                 )
             } else {
-                format!(
-                    "No videos in folders matching \"{query}\".\nPress / to change search or Esc to cancel."
-                )
+                format!("No videos in folder \"{query}\".\nPress / to pick another folder.")
             };
             let paragraph = Paragraph::new(message)
                 .wrap(Wrap { trim: true })
@@ -512,14 +614,256 @@ impl App {
         }
     }
 
+    fn music_detail(&self, session: &MusicSession) -> String {
+        let state = session.ipc.state();
+        let mut parts: Vec<String> = Vec::new();
+        match (state.time_pos, state.duration) {
+            (Some(pos), Some(dur)) => parts.push(format!(
+                "{}/{}",
+                media::format_duration(pos),
+                media::format_duration(dur)
+            )),
+            (Some(pos), None) => parts.push(media::format_duration(pos)),
+            _ => {}
+        }
+        if let Some(volume) = state.volume {
+            parts.push(format!("vol {:.0}", volume));
+        }
+        if state.playlist_count > 0 && state.playlist_pos >= 0 {
+            parts.push(format!(
+                "track {}/{}",
+                state.playlist_pos + 1,
+                state.playlist_count
+            ));
+        } else if state.path.is_none() && !state.idle_active && !session.queue.is_empty() {
+            parts.push(format!("track 1/{}", session.queue.len()));
+        }
+        parts.join(" | ")
+    }
+
+    fn music_status_line(&self) -> Option<String> {
+        let session = self.music.as_ref()?;
+        let state = session.ipc.state();
+        if state.idle_active {
+            return Some("Idle: mpv".to_string());
+        }
+        let state_text = if state.paused {
+            "Paused"
+        } else if state.path.is_some() {
+            "Playing"
+        } else {
+            "Starting"
+        };
+        let title = session
+            .display_title()
+            .map(String::as_str)
+            .unwrap_or("unknown track");
+        let detail = self.music_detail(session);
+        if detail.is_empty() {
+            Some(format!("{state_text}: {title}"))
+        } else {
+            Some(format!("{state_text}: {title} | {detail}"))
+        }
+    }
+
+    fn draw_music_view(&mut self, frame: &mut Frame, area: Rect) {
+        let metrics = self.metrics(area);
+        let content = metrics.grid;
+        if content.width == 0 || content.height == 0 {
+            return;
+        }
+        let Some(session) = self.music.as_ref() else {
+            let block = Block::default()
+                .title(" Music ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .border_style(Style::default().fg(Color::Yellow));
+            let inner = block.inner(content);
+            frame.render_widget(block, content);
+            let lines = vec![
+                Line::from("No music playing."),
+                Line::from(""),
+                Line::from("Press Enter in music mode to play selected or marked tracks as audio."),
+                Line::from(""),
+                Line::from("Tab: back to gallery  |  m: leave music mode"),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: true })
+                    .style(Style::default().fg(Color::Gray)),
+                inner,
+            );
+            return;
+        };
+
+        let state = session.ipc.state();
+        let current_key = session.display_key().cloned();
+        let current_title = session
+            .display_title()
+            .cloned()
+            .unwrap_or_else(|| "Unknown track".to_string());
+        let queue: Vec<(String, bool)> = session
+            .queue
+            .iter()
+            .map(|path| {
+                let title = session.title_for_path(path).cloned().unwrap_or_else(|| {
+                    Path::new(path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone())
+                });
+                let is_current = session.key_for_path(path) == current_key.as_ref();
+                (title, is_current)
+            })
+            .collect();
+        let state_text = if state.paused {
+            "Paused"
+        } else if state.path.is_some() {
+            "Playing"
+        } else {
+            "Starting"
+        };
+        let detail = self.music_detail(session);
+
+        let show_queue = queue.len() > 1 && content.width >= 44;
+        let queue_width = if show_queue {
+            (content.width * 2 / 5)
+                .clamp(24, 48)
+                .min(content.width.saturating_sub(20))
+        } else {
+            0
+        };
+        let left_width = content.width.saturating_sub(queue_width);
+        let left = Rect::new(content.x, content.y, left_width, content.height);
+        let left_block = Block::default()
+            .title(" Now playing ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(Color::Yellow));
+        let left_inner = left_block.inner(left);
+        frame.render_widget(left_block, left);
+        if left_inner.width == 0 || left_inner.height == 0 {
+            return;
+        }
+
+        let detail_height = left_inner.height.min(2);
+        let thumb_height = left_inner.height.saturating_sub(detail_height);
+        let thumb_area = Rect::new(left_inner.x, left_inner.y, left_inner.width, thumb_height);
+        if thumb_height > 0 {
+            if let Some(key) = current_key.as_deref() {
+                if let Some(cached) = self.thumbs.get_mut(key) {
+                    let font = self.picker.font_size();
+                    let fitted =
+                        fit_content_rect(thumb_area, cached.aspect, font.width, font.height);
+                    if fitted.width > 0 && fitted.height > 0 {
+                        let image = StatefulImage::<StatefulProtocol>::default()
+                            .resize(Resize::Scale(None));
+                        frame.render_stateful_widget(image, fitted, &mut cached.proto);
+                    }
+                } else {
+                    frame.render_widget(
+                        Paragraph::new("[no thumbnail]")
+                            .style(Style::default().fg(Color::DarkGray)),
+                        thumb_area,
+                    );
+                }
+            }
+        }
+        if detail_height > 0 {
+            let detail_area = Rect::new(
+                left_inner.x,
+                left_inner.y + left_inner.height - detail_height,
+                left_inner.width,
+                detail_height,
+            );
+            let mut lines = vec![Line::from(Span::styled(
+                current_title,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))];
+            if detail_height > 1 {
+                let state_detail = if detail.is_empty() {
+                    state_text.to_string()
+                } else {
+                    format!("{state_text} | {detail}")
+                };
+                lines.push(Line::from(Span::styled(
+                    state_detail,
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines), detail_area);
+        }
+
+        if show_queue {
+            let queue_rect = Rect::new(
+                content.x + left_width,
+                content.y,
+                queue_width,
+                content.height,
+            );
+            let queue_block = Block::default()
+                .title(" Queue ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .border_style(Style::default().fg(Color::Cyan));
+            let queue_inner = queue_block.inner(queue_rect);
+            frame.render_widget(queue_block, queue_rect);
+            if queue_inner.width == 0 || queue_inner.height == 0 {
+                return;
+            }
+            let current_index = queue
+                .iter()
+                .position(|(_, is_current)| *is_current)
+                .unwrap_or(0);
+            let height = queue_inner.height as usize;
+            let start = current_index
+                .saturating_sub(height / 2)
+                .min(queue.len().saturating_sub(height));
+            let lines: Vec<Line<'static>> = queue
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(height)
+                .map(|(index, (title, is_current))| {
+                    let label = format!(
+                        "{} {}. {}",
+                        if *is_current { ">" } else { " " },
+                        index + 1,
+                        title
+                    );
+                    let style = if *is_current {
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    Line::from(Span::styled(label, style))
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(lines), queue_inner);
+        }
+    }
+
     fn draw_top(&self, frame: &mut Frame, area: Rect) {
         if TOP_HEIGHT.min(area.height) == 0 {
             return;
         }
         let overlay_text = if self.overlay_names {
-            match self.items.get(self.current) {
-                Some(video) => video_summary_text(video),
-                None => "No videos".to_string(),
+            if self.music_mode && self.music_big_view {
+                self.music
+                    .as_ref()
+                    .and_then(|session| session.display_key())
+                    .and_then(|key| self.lib.get_video(key).ok().flatten())
+                    .map(|video| video_summary_text(&video))
+                    .unwrap_or_else(|| "Music view".to_string())
+            } else {
+                match self.items.get(self.current) {
+                    Some(video) => video_summary_text(video),
+                    None => "No videos".to_string(),
+                }
             }
         } else {
             String::new()
@@ -543,12 +887,19 @@ impl App {
         };
 
         if let Some(rect) = row(0) {
-            if !self.status.is_empty() {
+            let status = if self.scan_rx.is_some() {
+                if self.status == "Scan already running" {
+                    self.status.clone()
+                } else {
+                    format!("Scanning {}...", self.config.videos_root.display())
+                }
+            } else {
+                self.music_status_line()
+                    .unwrap_or_else(|| self.status.clone())
+            };
+            if !status.is_empty() {
                 frame.render_widget(
-                    Paragraph::new(Span::styled(
-                        self.status.clone(),
-                        Style::default().fg(Color::Yellow),
-                    )),
+                    Paragraph::new(Span::styled(status, Style::default().fg(Color::Yellow))),
                     rect,
                 );
             }
@@ -566,7 +917,7 @@ impl App {
                 self.config.videos_root.display()
             );
             if !self.query.trim().is_empty() {
-                line.push_str(&format!(" | search: {}", self.query.trim()));
+                line.push_str(&format!(" | folder: {}", self.query.trim()));
             }
             frame.render_widget(
                 Paragraph::new(Span::styled(line, Style::default().fg(Color::Gray))),
@@ -628,8 +979,11 @@ impl App {
             Line::from("Mark          Space toggle, Shift+Space/A select all"),
             Line::from("Play          Enter selected/marked, Shift+Enter separate mpv"),
             Line::from("Music mode    m toggle, Enter play selection as audio"),
-            Line::from("Music keys    p pause, 0/9 volume, Shift+arrows queue, Shift+h/l seek 5s"),
-            Line::from("Search        / filter folders in videos root"),
+            Line::from(
+                "Music keys    p pause, Shift+p close mpv, 0/9 volume, Shift+arrows queue, Shift+h/l seek 5s",
+            ),
+            Line::from("Music view    Tab big now-playing view and playlist queue"),
+            Line::from("Folders       / fuzzy-find folders in videos root"),
             Line::from("Details       i video information"),
             Line::from("Size          + / - thumbnail size"),
             Line::from("Scan          s rescan videos folder"),
@@ -647,24 +1001,61 @@ impl App {
     }
 
     fn draw_search(&self, frame: &mut Frame, area: Rect) {
+        let entries = self.folder_finder_entries();
+        let selected = if entries.is_empty() {
+            0
+        } else {
+            self.folder_index.min(entries.len() - 1)
+        };
         let input = Line::from(vec![
             Span::styled("> ", Style::default().fg(Color::Yellow)),
             Span::raw(self.search_input.clone()),
             Span::styled("_", Style::default().fg(Color::Yellow)),
         ]);
-        let matches = format!(
-            "{} video(s) of {} in matching folders",
-            self.items.len(),
-            self.total_visible
-        );
-        let hint = "Enter: apply  Esc: cancel  (matches folders in videos root)";
-        let lines: Vec<Line<'static>> = vec![
-            input,
-            Line::from(""),
-            Line::from(Span::styled(matches, Style::default().fg(Color::Gray))),
-            Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
-        ];
-        Self::draw_popup(frame, area, "Search", lines, 64);
+        let mut lines: Vec<Line<'static>> = vec![input, Line::from("")];
+        if entries.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No matching folders",
+                Style::default().fg(Color::Gray),
+            )));
+        } else {
+            let all_option = usize::from(self.search_input.trim().is_empty());
+            lines.push(Line::from(Span::styled(
+                format!("{} folder(s)", entries.len().saturating_sub(all_option)),
+                Style::default().fg(Color::Gray),
+            )));
+            let window = 10usize;
+            let start = selected
+                .saturating_sub(window / 2)
+                .min(entries.len().saturating_sub(window));
+            let end = (start + window).min(entries.len());
+            for (index, entry) in entries.iter().enumerate().take(end).skip(start) {
+                let label = if entry.is_empty() {
+                    "(all folders)".to_string()
+                } else {
+                    entry.clone()
+                };
+                let text = if index == selected {
+                    format!("> {label}")
+                } else {
+                    format!("  {label}")
+                };
+                let style = if index == selected {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(text, style)));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Enter: show folder  Esc: cancel  Up/Down: select  Ctrl+U: clear",
+            Style::default().fg(Color::DarkGray),
+        )));
+        Self::draw_popup(frame, area, "Folders", lines, 72);
     }
 
     fn info_lines(&self) -> Vec<Line<'static>> {
@@ -765,19 +1156,23 @@ impl App {
         }
         if self.search_open {
             match key.code {
-                KeyCode::Esc => self.cancel_search(),
-                KeyCode::Enter => self.commit_search(),
+                KeyCode::Esc => self.cancel_folder_finder(),
+                KeyCode::Enter => self.commit_folder_finder(),
+                KeyCode::Up if !alt && !ctrl => self.move_folder_finder(-1),
+                KeyCode::Down if !alt && !ctrl => self.move_folder_finder(1),
+                KeyCode::Char('p') if ctrl && !alt => self.move_folder_finder(-1),
+                KeyCode::Char('n') if ctrl && !alt => self.move_folder_finder(1),
                 KeyCode::Backspace => {
                     self.search_input.pop();
-                    self.apply_search_input();
+                    self.folder_index = 0;
                 }
                 KeyCode::Char('u') if ctrl && !alt => {
                     self.search_input.clear();
-                    self.apply_search_input();
+                    self.folder_index = 0;
                 }
                 KeyCode::Char(c) if !ctrl && !alt => {
                     self.search_input.push(c);
-                    self.apply_search_input();
+                    self.folder_index = 0;
                 }
                 _ => {}
             }
@@ -806,8 +1201,26 @@ impl App {
 
         if self.music_mode {
             match key.code {
+                KeyCode::Tab if !alt && !ctrl => {
+                    self.music_big_view = !self.music_big_view;
+                    self.status = if self.music_big_view {
+                        "Music view: Tab returns to gallery".to_string()
+                    } else {
+                        "Music mode: gallery view".to_string()
+                    };
+                    self.needs_clear = true;
+                    return;
+                }
                 KeyCode::Enter if !alt && !ctrl => {
                     self.start_music();
+                    return;
+                }
+                KeyCode::Char('P') if !alt && !ctrl => {
+                    self.stop_music();
+                    return;
+                }
+                KeyCode::Char('p') if shift && !alt && !ctrl => {
+                    self.stop_music();
                     return;
                 }
                 KeyCode::Char('p') if !alt && !ctrl => {
@@ -871,7 +1284,7 @@ impl App {
                 'A' => self.toggle_all(),
                 '+' | '=' => self.change_size(self.config.thumb_step as i32),
                 '-' => self.change_size(-(self.config.thumb_step as i32)),
-                's' => self.scan(),
+                's' => self.start_scan(),
                 'i' => self.open_info(),
                 '?' => self.open_help(),
                 '/' => self.open_search(),
@@ -963,14 +1376,8 @@ impl App {
         if self.items.is_empty() {
             return;
         }
-        let all_marked = self
-            .items
-            .iter()
-            .all(|video| self.marked.contains(&video.key));
-        if all_marked {
-            for video in &self.items {
-                self.marked.remove(&video.key);
-            }
+        if !self.marked.is_empty() {
+            self.marked.clear();
             self.status = "Selection cleared".to_string();
         } else {
             for video in &self.items {
@@ -1003,49 +1410,79 @@ impl App {
         self.needs_clear = true;
     }
 
+    fn folder_finder_entries(&self) -> Vec<String> {
+        let needle = self.search_input.trim().to_lowercase();
+        if needle.is_empty() {
+            let mut entries = vec![String::new()];
+            entries.extend(self.folders.iter().cloned());
+            return entries;
+        }
+        self.folders
+            .iter()
+            .filter(|folder| fuzzy_match(folder, &needle))
+            .cloned()
+            .collect()
+    }
+
     fn open_search(&mut self) {
-        self.search_prev_query = self.query.clone();
-        self.search_input = self.query.clone();
+        self.search_input.clear();
+        self.folder_index = if self.query.trim().is_empty() {
+            0
+        } else {
+            self.folders
+                .iter()
+                .position(|folder| folder.eq_ignore_ascii_case(self.query.trim()))
+                .map(|index| index + 1)
+                .unwrap_or(0)
+        };
         self.search_open = true;
         self.needs_clear = true;
     }
 
-    fn apply_search_input(&mut self) {
-        self.query = self.search_input.clone();
-        match self.refresh() {
-            Ok(()) => {
-                self.current = 0;
-                self.top_row = 0;
-            }
-            Err(error) => {
-                self.status = format!("Search failed: {error:#}");
-            }
+    fn move_folder_finder(&mut self, delta: isize) {
+        let entries = self.folder_finder_entries();
+        if entries.is_empty() {
+            self.folder_index = 0;
+            return;
         }
+        let last = entries.len() - 1;
+        let current = self.folder_index.min(last) as isize;
+        self.folder_index = (current + delta).clamp(0, last as isize) as usize;
     }
 
-    fn cancel_search(&mut self) {
+    fn cancel_folder_finder(&mut self) {
         self.search_open = false;
-        self.search_input = self.search_prev_query.clone();
-        self.query = self.search_prev_query.clone();
-        if let Err(error) = self.refresh() {
-            self.status = format!("Refresh failed: {error:#}");
+        self.search_input.clear();
+        self.folder_index = 0;
+        self.needs_clear = true;
+    }
+
+    fn commit_folder_finder(&mut self) {
+        let entries = self.folder_finder_entries();
+        if entries.is_empty() {
+            self.status = "No folders match".to_string();
+            return;
         }
-        self.current = self.current.min(self.items.len().saturating_sub(1));
+        let selected = entries[self.folder_index.min(entries.len() - 1)].clone();
+        self.search_open = false;
+        self.search_input.clear();
+        self.folder_index = 0;
+        self.query = selected;
+        self.current = 0;
         self.top_row = 0;
         self.needs_clear = true;
-    }
-
-    fn commit_search(&mut self) {
-        self.search_open = false;
-        self.needs_clear = true;
-        let query = self.query.trim();
-        if query.is_empty() {
-            self.status = format!("Showing {} video(s)", self.items.len());
-        } else {
-            self.status = format!(
-                "{} video(s) in matching folders for \"{query}\"",
-                self.items.len()
-            );
+        match self.refresh() {
+            Ok(()) => {
+                let folder = self.query.trim();
+                self.status = if folder.is_empty() {
+                    format!("Showing all {} video(s)", self.items.len())
+                } else {
+                    format!("Folder \"{folder}\": {} video(s)", self.items.len())
+                };
+            }
+            Err(error) => {
+                self.status = format!("Refresh failed: {error:#}");
+            }
         }
     }
 
@@ -1162,6 +1599,8 @@ impl App {
                 ipc,
                 child: None,
                 keys_by_path: HashMap::new(),
+                titles_by_path: HashMap::new(),
+                queue: Vec::new(),
             });
             return Ok(());
         }
@@ -1173,6 +1612,8 @@ impl App {
                     ipc,
                     child: Some(child),
                     keys_by_path: HashMap::new(),
+                    titles_by_path: HashMap::new(),
+                    queue: Vec::new(),
                 });
                 return Ok(());
             }
@@ -1199,6 +1640,8 @@ impl App {
                     ipc,
                     child: None,
                     keys_by_path: HashMap::new(),
+                    titles_by_path: HashMap::new(),
+                    queue: Vec::new(),
                 });
                 true
             }
@@ -1225,11 +1668,40 @@ impl App {
         }
     }
 
+    fn stop_music(&mut self) {
+        let Some(mut session) = self.music.take() else {
+            self.status = "No music session to stop".to_string();
+            return;
+        };
+        let _ = session.ipc.quit();
+        if let Some(mut child) = session.child.take() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        self.status = "Music: mpv closed".to_string();
+        self.needs_clear = true;
+    }
+
     fn toggle_music_mode(&mut self) {
         self.music_mode = !self.music_mode;
+        if !self.music_mode {
+            self.music_big_view = false;
+        }
+        self.needs_clear = true;
         self.status = if self.music_mode {
-            "Music mode: Enter play, p pause, 0/9 volume, Shift+arrows queue, Shift+h/l seek"
-                .to_string()
+            "Music mode: Enter play, p pause, Shift+p stop, Tab view".to_string()
         } else {
             "Music mode off".to_string()
         };
@@ -1250,13 +1722,13 @@ impl App {
             return;
         }
 
-        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut entries: Vec<(String, String, String)> = Vec::new();
         let mut missing = 0usize;
         for video in &targets {
             match video.existing_local_path() {
                 Some(path) => {
                     let path = normalize_local_path(path);
-                    entries.push((video.key.clone(), path));
+                    entries.push((video.key.clone(), path, video.display_title()));
                 }
                 None => missing += 1,
             }
@@ -1266,10 +1738,14 @@ impl App {
             return;
         }
 
-        let paths: Vec<String> = entries.iter().map(|(_, path)| path.clone()).collect();
+        let paths: Vec<String> = entries.iter().map(|(_, path, _)| path.clone()).collect();
         let keys_by_path: HashMap<String, String> = entries
             .iter()
-            .map(|(key, path)| (path.clone(), key.clone()))
+            .map(|(key, path, _)| (path.clone(), key.clone()))
+            .collect();
+        let titles_by_path: HashMap<String, String> = entries
+            .iter()
+            .map(|(_, path, title)| (path.clone(), title.clone()))
             .collect();
         if let Err(error) = self.ensure_music_for_launch() {
             self.status = format!("Music failed: {error:#}");
@@ -1283,11 +1759,16 @@ impl App {
             Some(Ok(())) => {
                 if let Some(session) = self.music.as_mut() {
                     session.keys_by_path = keys_by_path;
+                    session.titles_by_path = titles_by_path;
+                    session.queue = paths;
                 }
-                self.status = format!("Music: {} track(s) queued", paths.len());
-                if missing > 0 {
-                    self.status
-                        .push_str(&format!(" ({missing} skipped: no local file)"));
+                self.status = if missing > 0 {
+                    format!("Music: {missing} skipped (no local file)")
+                } else {
+                    String::new()
+                };
+                if self.music_big_view {
+                    self.needs_clear = true;
                 }
             }
             Some(Err(error)) => {
@@ -1344,12 +1825,26 @@ impl App {
         if !self.ensure_existing_music() {
             return;
         }
+        let old_pos = self
+            .music
+            .as_ref()
+            .map(|session| session.ipc.state().playlist_pos);
         let result = self
             .music
             .as_mut()
             .map(|session| session.ipc.move_track(delta));
         match result {
             Some(Ok(true)) => {
+                if let (Some(session), Some(old)) = (self.music.as_mut(), old_pos) {
+                    let target = old + delta;
+                    if old >= 0
+                        && target >= 0
+                        && (old as usize) < session.queue.len()
+                        && (target as usize) < session.queue.len()
+                    {
+                        session.queue.swap(old as usize, target as usize);
+                    }
+                }
                 self.status = if delta < 0 {
                     "Music: moved track up in queue".to_string()
                 } else {
@@ -1397,8 +1892,10 @@ impl App {
         let mut lost = false;
         let mut close_status = None;
         let mut pause_changed = None;
+        let mut path_changed = false;
         if let Some(session) = self.music.as_mut() {
             let before_paused = session.ipc.state().paused;
+            let before_path = session.ipc.state().path.clone();
             match session.ipc.poll() {
                 Ok(updated) => changed = updated,
                 Err(error) => {
@@ -1412,6 +1909,7 @@ impl App {
             if session.ipc.state().paused != before_paused {
                 pause_changed = Some(session.ipc.state().paused);
             }
+            path_changed = session.ipc.state().path != before_path;
             if let Some(child) = session.child.as_mut() {
                 match child.try_wait() {
                     Ok(Some(_)) => {
@@ -1439,6 +1937,12 @@ impl App {
             } else {
                 "Music: playing".to_string()
             };
+            changed = true;
+        }
+        if path_changed {
+            if self.music_mode && self.music_big_view {
+                self.needs_clear = true;
+            }
             changed = true;
         }
         changed
@@ -1509,12 +2013,12 @@ fn normalize_local_path(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
-fn video_folder_matches(video: &Video, tokens: &[String], videos_root: &Path) -> bool {
+fn video_folders(video: &Video, videos_root: &Path) -> Vec<String> {
     let mut folders: Vec<String> = Vec::new();
     if let Some(folder) = video.folder.as_deref() {
         let folder = folder.trim();
         if !folder.is_empty() {
-            folders.push(folder.replace('\\', "/").to_lowercase());
+            folders.push(folder.replace('\\', "/"));
         }
     }
     for location in &video.locations {
@@ -1529,11 +2033,42 @@ fn video_folder_matches(video: &Video, tokens: &[String], videos_root: &Path) ->
         if relative.as_os_str().is_empty() {
             continue;
         }
-        folders.push(relative.to_string_lossy().replace('\\', "/").to_lowercase());
+        folders.push(relative.to_string_lossy().replace('\\', "/"));
     }
     folders
-        .iter()
-        .any(|folder| tokens.iter().all(|token| folder.contains(token)))
+}
+
+fn add_folder_ancestors(folder: &str, folders: &mut HashSet<String>) {
+    let mut current = folder.trim_matches('/');
+    while !current.is_empty() {
+        folders.insert(current.to_string());
+        match current.rfind('/') {
+            Some(index) => current = &current[..index],
+            None => break,
+        }
+    }
+}
+
+fn video_in_folder(video: &Video, folder_filter: &str, videos_root: &Path) -> bool {
+    let filter = folder_filter.trim().trim_matches('/').to_lowercase();
+    if filter.is_empty() {
+        return true;
+    }
+    video_folders(video, videos_root).iter().any(|folder| {
+        let folder = folder.to_lowercase();
+        folder == filter
+            || folder
+                .strip_prefix(&filter)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn fuzzy_match(candidate: &str, query: &str) -> bool {
+    let mut chars = candidate.chars().flat_map(char::to_lowercase);
+    query
+        .chars()
+        .flat_map(char::to_lowercase)
+        .all(|needle| chars.any(|character| character == needle))
 }
 
 fn border_visual(current: bool, marked: bool, playing: bool) -> (Color, BorderType, bool) {

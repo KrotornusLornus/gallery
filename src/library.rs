@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -92,6 +92,7 @@ impl Library {
         }
         let conn =
             Connection::open(path).with_context(|| format!("open library {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         let library = Self { conn };
         library.migrate()?;
         Ok(library)
