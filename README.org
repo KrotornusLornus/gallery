@@ -1,0 +1,94 @@
+#+TITLE: Gallery
+#+STARTUP: overview
+
+Gallery is a keyboard-driven video library and terminal gallery written in
+Rust. It indexes local video files and online video URLs, stores metadata in
+SQLite, generates cached thumbnails, and lets you browse, label, move, import,
+download, and play them from a single TUI.
+
+* What it does
+
+- Scans configured video folders and identifies local files by content
+  fingerprint, so renaming or moving a file keeps its record.
+- Imports online videos through =yt-dlp=, with optional download to local
+  storage.
+- Generates and caches JPEG thumbnails with =ffmpeg= and probes metadata with
+  =ffprobe=.
+- Supports labels, virtual folders, selection, hiding, moving files, and
+  deleting records or content.
+- Plays videos with =mpv=, including a dedicated music mode with a playlist,
+  cover art, pause, seek, volume, and queue navigation.
+- Shows thumbnail grids through =ratatui-image= using the terminal's image
+  protocol, falling back to half-block rendering when needed.
+
+* How it works
+
+The application opens a SQLite database at =~/.local/share/gallery/library.db=
+and stores generated thumbnails under =~/.cache/gallery/thumbs=. Scanning and
+importing run in background threads and report progress and results in the
+top status line. The gallery draws a paginated square-thumbnail grid and
+uses Sixel/Kitty/graphics protocols when available to display cached images.
+
+Online operations use =yt-dlp= for metadata, thumbnails, and downloads.
+Playback and music mode launch =mpv= and control it over a private IPC socket.
+Folder search, URL import, download, and move/assign dialogs are built into
+the TUI.
+
+* Requirements
+
+- Rust toolchain with edition 2024 support.
+- =ffmpeg= and =ffprobe= on =PATH= for local video metadata and thumbnails.
+- =mpv= for video playback and music mode.
+- =yt-dlp= for online imports and downloads.
+- =cliphist= for clipboard URL imports (optional).
+- A terminal with graphics support for full image rendering; half-block
+  fallback works without it.
+
+* Build and run
+
+#+begin_src sh
+cargo build --release
+cargo run --release
+#+end_src
+
+The release binary is =target/release/gallery=.
+
+* Basic controls
+
+- =h/j/k/l= or arrow keys :: move selection.
+- =Shift+h= / =Shift+l= :: previous/next page.
+- =Enter= :: play selected or marked videos.
+- =Space= / =Shift+Space= :: mark one / mark all visible.
+- =Tab= :: toggle music mode.
+- =a= in music mode :: append selection to the music playlist.
+- =p=, =0/9=, =,/.=, =Shift+arrows= :: pause, volume, seek, and queue controls in music mode.
+- =/= :: fuzzy folder search.
+- =s= :: scan the videos folder.
+- =Shift+i= / =Shift+u= :: import URLs / download online videos.
+- =Shift+m= :: move or assign selected records to a folder.
+- =i= :: show video details; =?= :: show full help.
+- =q= or =Esc= :: quit.
+
+* Configuration
+
+Environment variables override the defaults:
+
+| Variable                     | Default / meaning                         |
+|------------------------------+-------------------------------------------|
+| =GALLERY_DATA_DIR=           | =~/.local/share/gallery=                  |
+| =GALLERY_CACHE_DIR=          | =~/.cache/gallery=                        |
+| =GALLERY_VIDEOS_ROOT=        | =~/Videos=                                |
+| =GALLERY_THUMB_WIDTH=        | =480= pixels                              |
+| =GALLERY_THUMB_SIZE=         | =190= pixels                              |
+| =GALLERY_MAX_PLAYBACK_HEIGHT= | =720= pixels                              |
+
+* Project layout
+
+- =src/tui.rs= :: terminal interface, gallery grid, music sidebar, dialogs, and key handling.
+- =src/library.rs= :: SQLite persistence for videos, paths, labels, and folders.
+- =src/media.rs= :: probing, fingerprinting, and thumbnail generation.
+- =src/import.rs= :: local scanning and import workflows.
+- =src/online.rs= :: yt-dlp integration and download handling.
+- =src/mpv.rs= :: mpv process and IPC control.
+- =src/config.rs= :: paths, defaults, and environment configuration.
+- =init.spec.org= :: detailed functional specification.
