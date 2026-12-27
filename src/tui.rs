@@ -31,7 +31,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const TOP_HEIGHT: u16 = 1;
-const BOTTOM_HEIGHT: u16 = 1;
 const GAP_X: u16 = 0;
 const GAP_Y: u16 = 0;
 const SIDE_MARGIN: u16 = 2;
@@ -433,7 +432,6 @@ struct App {
     move_folder_index: usize,
     move_folder_targets: Vec<String>,
     status: String,
-    status_notice: Option<(String, Instant)>,
     needs_clear: bool,
     should_quit: bool,
 }
@@ -479,7 +477,6 @@ impl App {
             move_folder_index: 0,
             move_folder_targets: Vec::new(),
             status: String::new(),
-            status_notice: None,
             needs_clear: false,
             should_quit: false,
         };
@@ -563,9 +560,11 @@ impl App {
                 match result {
                     Ok(summary) => {
                         self.status = import::format_scan_summary(&summary);
-                        self.needs_clear = true;
+                        let before = self.grid_signature();
                         if let Err(error) = self.refresh() {
                             self.status = format!("Refresh failed: {error:#}");
+                        } else if self.grid_signature() != before {
+                            self.needs_clear = true;
                         }
                     }
                     Err(error) => {
@@ -637,9 +636,11 @@ impl App {
                         }
                         self.show_notice(status);
                         self.failed_thumbs.clear();
-                        self.needs_clear = true;
+                        let before = self.grid_signature();
                         if let Err(error) = self.refresh() {
                             self.status = format!("Refresh failed: {error:#}");
+                        } else if self.grid_signature() != before {
+                            self.needs_clear = true;
                         }
                     }
                     Err(error) => {
@@ -682,9 +683,11 @@ impl App {
                         }
                         self.show_notice(status);
                         self.failed_thumbs.clear();
-                        self.needs_clear = true;
+                        let before = self.grid_signature();
                         if let Err(error) = self.refresh() {
                             self.status = format!("Refresh failed: {error:#}");
+                        } else if self.grid_signature() != before {
+                            self.needs_clear = true;
                         }
                     }
                     Err(error) => {
@@ -703,8 +706,7 @@ impl App {
     }
 
     fn show_notice(&mut self, text: String) {
-        self.status = text.clone();
-        self.status_notice = Some((text, Instant::now() + Duration::from_secs(10)));
+        self.status = text;
     }
 
     fn open_online_menu(&mut self) {
@@ -1169,17 +1171,37 @@ impl App {
 
     fn content_area(&self, area: Rect) -> Rect {
         let top = TOP_HEIGHT.min(area.height);
-        let bottom = if self.music_mode {
-            0
-        } else {
-            BOTTOM_HEIGHT.min(area.height.saturating_sub(top))
-        };
         Rect::new(
             area.x,
             area.y + top,
             area.width,
-            area.height.saturating_sub(top).saturating_sub(bottom),
+            area.height.saturating_sub(top),
         )
+    }
+
+    fn has_running_task(&self) -> bool {
+        self.scan_rx.is_some()
+            || self.clipboard_rx.is_some()
+            || self.import_rx.is_some()
+            || self.download_rx.is_some()
+    }
+
+    fn clear_status(&mut self) {
+        self.status.clear();
+    }
+
+    fn grid_signature(&self) -> Vec<(String, Option<String>, Option<String>, Option<String>)> {
+        self.items
+            .iter()
+            .map(|video| {
+                (
+                    video.key.clone(),
+                    video.title.clone(),
+                    video.thumb_path.clone(),
+                    video.thumb_checksum.clone(),
+                )
+            })
+            .collect()
     }
 
     fn music_sidebar_width(&self, area: Rect) -> u16 {
@@ -1545,7 +1567,6 @@ impl App {
         if self.music_mode {
             self.draw_music_sidebar(frame, area);
         }
-        self.draw_bottom(frame, area);
         if self.show_info {
             self.draw_info(frame, area);
         } else if self.show_help {
@@ -1670,47 +1691,6 @@ impl App {
             parts.push(format!("◀)) {:.0}", volume));
         }
         parts.join("  ")
-    }
-
-    fn music_status_line(&self, max_width: usize) -> Option<String> {
-        let session = self.music.as_ref()?;
-        let state = session.ipc.state();
-        if state.idle_active {
-            return Some(shorten_for_display("Idle: mpv", max_width));
-        }
-        if max_width == 0 {
-            return Some(String::new());
-        }
-        let icon = music_state_icon(session);
-        let title = session
-            .display_title()
-            .map(String::as_str)
-            .unwrap_or("unknown track");
-        let detail = self.music_detail(session);
-        let prefix = format!("{icon} ");
-        let suffix = if detail.is_empty() {
-            String::new()
-        } else {
-            format!(" | {detail}")
-        };
-        let prefix_len = prefix.chars().count();
-        let suffix_len = suffix.chars().count();
-        if prefix_len + suffix_len >= max_width {
-            if prefix_len >= max_width {
-                return Some(prefix.trim_end().chars().take(max_width).collect());
-            }
-            let budget = max_width - prefix_len;
-            let suffix_text = suffix.trim_start_matches(" | ");
-            return Some(format!(
-                "{prefix}{}",
-                shorten_for_display(suffix_text, budget)
-            ));
-        }
-        let title_budget = max_width - prefix_len - suffix_len;
-        Some(format!(
-            "{prefix}{}{suffix}",
-            shorten_for_display(title, title_budget)
-        ))
     }
 
     fn draw_music_sidebar(&mut self, frame: &mut Frame, area: Rect) {
@@ -1935,6 +1915,18 @@ impl App {
         } else {
             String::new()
         };
+        let status_message = self.status.trim();
+        let showing_status = !status_message.is_empty();
+        let left_text = if showing_status {
+            status_message.to_string()
+        } else {
+            title
+        };
+        let left_color = if showing_status {
+            Color::Yellow
+        } else {
+            Color::Cyan
+        };
         let position = if self.items.is_empty() {
             "0/0".to_string()
         } else {
@@ -1950,10 +1942,21 @@ impl App {
                 self.items.len().div_ceil(page_size),
             )
         };
-        let base = format!(
+        let mut base = format!(
             "[{position}] ✓ [{}] | ≡ [{page}/{page_count}]",
             self.marked.len()
         );
+        if !self.music_mode
+            && self
+                .music
+                .as_ref()
+                .is_some_and(|session| session.ipc.is_playing())
+        {
+            base.push_str(" [♪]");
+        }
+        if self.has_running_task() {
+            base.push_str(" ⟳");
+        }
         let folder = if !self.query.trim().is_empty() {
             self.query.trim().to_string()
         } else {
@@ -1964,14 +1967,14 @@ impl App {
                 .unwrap_or_else(|| self.config.videos_root.display().to_string())
         };
         let sep = " | ";
-        let title_gap: u16 = if title.is_empty() { 0 } else { 2 };
-        let min_title = if title.is_empty() {
+        let left_gap: u16 = if left_text.is_empty() { 0 } else { 2 };
+        let min_left = if left_text.is_empty() {
             0
         } else {
-            (text_width / 3).min(20).saturating_add(title_gap)
+            (text_width / 3).min(20).saturating_add(left_gap)
         };
         let max_right = text_width
-            .saturating_sub(min_title)
+            .saturating_sub(min_left)
             .max(base.chars().count().min(text_width as usize) as u16);
         let base_len = base.chars().count();
         let max_right_chars = max_right as usize;
@@ -1984,20 +1987,20 @@ impl App {
         let right_width = right.chars().count().min(text_width as usize) as u16;
         let left_width = text_width
             .saturating_sub(right_width)
-            .saturating_sub(title_gap);
-        if left_width > 0 && !title.is_empty() {
+            .saturating_sub(left_gap);
+        if left_width > 0 && !left_text.is_empty() {
             let left_area = Rect::new(text_x, area.y, left_width, 1);
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    shorten_for_display(&title, left_width as usize),
-                    Style::default().fg(Color::Cyan),
+                    shorten_for_display(&left_text, left_width as usize),
+                    Style::default().fg(left_color),
                 )),
                 left_area,
             );
         }
         if right_width > 0 {
-            let gap = if left_width > 0 && !title.is_empty() {
-                title_gap
+            let gap = if left_width > 0 && !left_text.is_empty() {
+                left_gap
             } else {
                 0
             };
@@ -2009,65 +2012,6 @@ impl App {
                 )))
                 .alignment(Alignment::Right),
                 right_area,
-            );
-        }
-    }
-
-    fn draw_bottom(&self, frame: &mut Frame, area: Rect) {
-        if self.music_mode {
-            return;
-        }
-        let bottom_height = BOTTOM_HEIGHT.min(area.height);
-        if bottom_height == 0 {
-            return;
-        }
-        let margin = SIDE_MARGIN.min(area.width / 2);
-        let text_width = area.width.saturating_sub(margin * 2);
-        if text_width == 0 {
-            return;
-        }
-        let rect = Rect::new(
-            area.x + margin,
-            area.y + area.height - bottom_height,
-            text_width,
-            1,
-        );
-        let fallback_status = || {
-            if self.status.trim().is_empty() {
-                "No videos playing".to_string()
-            } else {
-                self.status.clone()
-            }
-        };
-        let status = if self.scan_rx.is_some() {
-            if self.status == "Scan already running" {
-                self.status.clone()
-            } else {
-                format!("Scanning {}...", self.config.videos_root.display())
-            }
-        } else if self.clipboard_rx.is_some()
-            || self.import_rx.is_some()
-            || self.download_rx.is_some()
-        {
-            self.status.clone()
-        } else if let Some((notice, until)) = &self.status_notice {
-            if self.status == *notice && Instant::now() < *until {
-                notice.clone()
-            } else {
-                self.music_status_line(text_width as usize)
-                    .unwrap_or_else(fallback_status)
-            }
-        } else {
-            self.music_status_line(text_width as usize)
-                .unwrap_or_else(fallback_status)
-        };
-        if !status.is_empty() {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    shorten_for_display(&status, text_width as usize),
-                    Style::default().fg(Color::Yellow),
-                )),
-                rect,
             );
         }
     }
@@ -2992,6 +2936,7 @@ impl App {
     }
 
     fn move_left(&mut self, area: Rect) {
+        self.clear_status();
         if self.items.is_empty() {
             return;
         }
@@ -3002,6 +2947,7 @@ impl App {
     }
 
     fn move_right(&mut self, area: Rect) {
+        self.clear_status();
         if self.items.is_empty() {
             return;
         }
@@ -3012,6 +2958,7 @@ impl App {
     }
 
     fn move_up(&mut self, area: Rect) {
+        self.clear_status();
         let metrics = self.metrics(area);
         let cols = metrics.cols.max(1);
         let page_start = self.top_row.saturating_mul(cols);
@@ -3021,6 +2968,7 @@ impl App {
     }
 
     fn move_down(&mut self, area: Rect) {
+        self.clear_status();
         let metrics = self.metrics(area);
         let cols = metrics.cols.max(1);
         let page_end = (self.top_row + metrics.rows.max(1)).saturating_mul(cols);
@@ -3031,6 +2979,7 @@ impl App {
     }
 
     fn move_page(&mut self, area: Rect, delta: isize) {
+        self.clear_status();
         if self.items.is_empty() {
             return;
         }
