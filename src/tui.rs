@@ -5,6 +5,7 @@ use crate::media;
 use crate::mpv::{self, MpvIpc};
 use crate::online;
 use anyhow::{Context, Result, bail};
+use image::DynamicImage;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
@@ -14,14 +15,14 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::{Resize, StatefulImage};
+use ratatui_image::{FontSize, Resize, StatefulImage};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,14 +31,32 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const TOP_HEIGHT: u16 = 1;
-const BOTTOM_HEIGHT: u16 = 2;
+const BOTTOM_HEIGHT: u16 = 1;
 const GAP_X: u16 = 0;
 const GAP_Y: u16 = 0;
+const SIDE_MARGIN: u16 = 2;
+
+fn grid_area(area: Rect) -> Rect {
+    let top = TOP_HEIGHT.min(area.height);
+    let bottom = BOTTOM_HEIGHT.min(area.height.saturating_sub(top));
+    Rect::new(
+        area.x,
+        area.y + top,
+        area.width,
+        area.height.saturating_sub(top).saturating_sub(bottom),
+    )
+}
 
 struct CachedThumb {
     checksum: Option<String>,
     proto: StatefulProtocol,
     aspect: f64,
+    grid: Option<GridThumb>,
+}
+
+struct GridThumb {
+    target: (u32, u32),
+    proto: StatefulProtocol,
 }
 
 struct Player {
@@ -247,6 +266,8 @@ enum RecordMove {
 
 struct GridMetrics {
     grid: Rect,
+    offset_x: u16,
+    offset_y: u16,
     cols: usize,
     rows: usize,
     box_w: u16,
@@ -276,7 +297,8 @@ pub fn run(config: Config, library: Library) -> Result<()> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let picker =
+        normalize_picker_font(Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks()));
     let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
         | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
@@ -305,6 +327,9 @@ fn run_loop(
         app.start_scan();
     }
     app.needs_clear = true;
+    let initial_size = terminal.size()?;
+    let initial_area = Rect::new(0, 0, initial_size.width, initial_size.height);
+    app.grid_rows = app.default_grid_rows(initial_area);
 
     let mut dirty = true;
     loop {
@@ -327,7 +352,9 @@ fn run_loop(
                     app.handle_key(area, key);
                     dirty = true;
                 }
-                Event::Resize(_, _) => {
+                Event::Resize(width, height) => {
+                    let area = Rect::new(0, 0, width, height);
+                    app.grid_rows = app.grid_rows.min(app.max_grid_rows(area)).max(1);
                     app.needs_clear = true;
                     dirty = true;
                 }
@@ -377,7 +404,7 @@ struct App {
     folders: Vec<String>,
     query: String,
     total_visible: usize,
-    thumb_size: u16,
+    grid_rows: usize,
     thumbs: HashMap<String, CachedThumb>,
     failed_thumbs: HashSet<String>,
     players: Vec<Player>,
@@ -406,7 +433,6 @@ struct App {
 
 impl App {
     fn new(config: Config, lib: Library, picker: Picker) -> Result<Self> {
-        let thumb_size = config.thumb_size;
         let mut app = Self {
             config,
             lib,
@@ -425,7 +451,7 @@ impl App {
             folders: Vec::new(),
             query: String::new(),
             total_visible: 0,
-            thumb_size,
+            grid_rows: 0,
             thumbs: HashMap::new(),
             failed_thumbs: HashSet::new(),
             players: Vec::new(),
@@ -1136,47 +1162,101 @@ impl App {
     }
 
     fn metrics(&self, area: Rect) -> GridMetrics {
-        let top = TOP_HEIGHT.min(area.height);
-        let bottom = BOTTOM_HEIGHT.min(area.height.saturating_sub(top));
-        let grid = Rect::new(
-            area.x,
-            area.y + top,
-            area.width,
-            area.height.saturating_sub(top).saturating_sub(bottom),
-        );
+        self.metrics_for_rows(area, self.grid_rows.max(1))
+    }
+
+    fn metrics_for_rows(&self, area: Rect, requested_rows: usize) -> GridMetrics {
+        let grid = grid_area(area);
         let font = self.picker.font_size();
         let font_w = font.width.max(1) as u32;
         let font_h = font.height.max(1) as u32;
-        let size = self.thumb_size.max(1) as u32;
-        let desired_w = size.div_ceil(font_w).max(3) as u16;
+        let max_rows_by_height = ((grid.height.saturating_add(GAP_Y)) / (3 + GAP_Y)).max(1);
+        let rows = requested_rows
+            .max(1)
+            .min(max_rows_by_height as usize)
+            .max(1) as u16;
+        let slot_h_limit = grid.height.saturating_add(GAP_Y) / rows;
+        let box_h_limit = slot_h_limit.saturating_sub(GAP_Y).max(3);
+        let inner_h_limit = box_h_limit.saturating_sub(2);
+        let inner_w_limit = grid.width.saturating_sub(2).max(1);
+        let max_w_px = inner_w_limit as u32 * font_w;
+        let max_h_px = inner_h_limit as u32 * font_h;
+        let (inner_w, inner_h) = fit_square_cells(max_w_px, max_h_px, font.width, font.height);
+        let box_w = inner_w.saturating_add(2).max(3);
+        let box_h = inner_h.saturating_add(2).max(3);
         let cols = if grid.width == 0 {
             1
         } else {
-            (grid.width / desired_w).max(1) as usize
+            (grid
+                .width
+                .saturating_add(GAP_X)
+                .checked_div(box_w.saturating_add(GAP_X))
+                .unwrap_or(0))
+            .max(1) as usize
         };
         let cols_u16 = cols.min(u16::MAX as usize) as u16;
-        let usable_w = grid
-            .width
-            .saturating_sub(GAP_X.saturating_mul(cols_u16.saturating_sub(1)));
-        let box_w = (usable_w / cols_u16.max(1)).max(3);
-        let box_h = ((box_w as f64 * font_w as f64 / font_h as f64).round() as u32)
-            .clamp(3, u16::MAX as u32) as u16;
         let slot_w = box_w.saturating_add(GAP_X);
         let slot_h = box_h.saturating_add(GAP_Y);
-        let rows = if grid.height < box_h {
-            1
-        } else {
-            ((grid.height.saturating_add(GAP_Y) / slot_h).max(1)) as usize
-        };
+        let used_w = cols_u16
+            .saturating_mul(slot_w)
+            .saturating_sub(GAP_X)
+            .min(grid.width);
+        let offset_x = grid.width.saturating_sub(used_w) / 2;
+        let used_h = (rows as u16)
+            .saturating_mul(slot_h)
+            .saturating_sub(GAP_Y)
+            .min(grid.height);
+        let offset_y = grid.height.saturating_sub(used_h) / 2;
         GridMetrics {
             grid,
+            offset_x,
+            offset_y,
             cols,
-            rows,
+            rows: rows as usize,
             box_w,
             box_h,
             slot_w,
             slot_h,
         }
+    }
+
+    fn grid_thumb_size_px(&self, metrics: &GridMetrics) -> (u32, u32) {
+        let font = self.picker.font_size();
+        (
+            metrics.box_w.saturating_sub(2) as u32 * font.width.max(1) as u32,
+            metrics.box_h.saturating_sub(2) as u32 * font.height.max(1) as u32,
+        )
+    }
+
+    fn default_grid_rows(&self, area: Rect) -> usize {
+        let grid = grid_area(area);
+        let font = self.picker.font_size();
+        let (_, inner_h) = square_image_cells(
+            self.config.thumb_size,
+            font.width.max(1),
+            font.height.max(1),
+        );
+        let box_h = inner_h.saturating_add(2).max(3);
+        let rows = if grid.height == 0 {
+            1
+        } else {
+            ((grid.height.saturating_add(GAP_Y) / box_h.saturating_add(GAP_Y)).max(1)) as usize
+        };
+        rows.min(self.max_grid_rows(area)).max(1)
+    }
+
+    fn max_grid_rows(&self, area: Rect) -> usize {
+        let grid = grid_area(area);
+        let max_rows = ((grid.height.saturating_add(GAP_Y)) / (3 + GAP_Y)).max(1) as usize;
+        let min_px = self.config.min_thumb_size as u32;
+        for rows in (1..=max_rows).rev() {
+            let metrics = self.metrics_for_rows(area, rows);
+            let (width, height) = self.grid_thumb_size_px(&metrics);
+            if metrics.rows == rows && width >= min_px && height >= min_px {
+                return rows;
+            }
+        }
+        1
     }
 
     fn update_scroll(&mut self, area: Rect) {
@@ -1185,27 +1265,26 @@ impl App {
             self.top_row = 0;
             return;
         }
-        let previous_top = self.top_row;
-        let current_row = self.current / metrics.cols;
-        if current_row < self.top_row {
-            self.top_row = current_row;
-        }
-        if current_row >= self.top_row.saturating_add(metrics.rows) {
-            self.top_row = current_row + 1 - metrics.rows;
-        }
-        let last_row = (self.items.len() - 1) / metrics.cols;
-        let max_top = last_row.saturating_sub(metrics.rows.saturating_sub(1));
-        if self.top_row > max_top {
-            self.top_row = max_top;
-        }
-        if self.top_row != previous_top {
-            self.needs_clear = true;
+        let cols = metrics.cols.max(1);
+        let rows = metrics.rows.max(1);
+        let page_size = cols * rows;
+        let page_start = self.top_row.saturating_mul(cols);
+        let page_end = page_start.saturating_add(page_size);
+        let aligned = self.top_row % rows == 0;
+        if !aligned || self.current < page_start || self.current >= page_end {
+            let page = self.current / page_size;
+            let desired_top = page.saturating_mul(rows);
+            if self.top_row != desired_top {
+                self.top_row = desired_top;
+                self.needs_clear = true;
+            }
         }
     }
 
     fn prepare_visible(&mut self, area: Rect) {
         let metrics = self.metrics(area);
-        if self.music_mode && self.music_big_view {
+        let music_big_view = self.music_mode && self.music_big_view;
+        if music_big_view {
             let key = self
                 .music
                 .as_ref()
@@ -1220,15 +1299,30 @@ impl App {
         if self.items.is_empty() {
             return;
         }
+        let grid_target = (!music_big_view && metrics.box_w > 2 && metrics.box_h > 2)
+            .then(|| self.grid_thumb_size_px(&metrics));
         let start = self.top_row.saturating_mul(metrics.cols);
         let end = start
             .saturating_add(metrics.cols.saturating_mul(metrics.rows))
             .min(self.items.len());
+        let mut visible_keys = HashSet::new();
         for index in start..end {
             let key = self.items[index].key.clone();
             let video = self.items[index].clone();
             if let Some(updated) = self.ensure_cached_thumbnail(&key, video) {
                 self.items[index] = updated;
+            }
+            if let Some(target) = grid_target {
+                let video = self.items[index].clone();
+                self.ensure_grid_thumbnail(&key, &video, target);
+                visible_keys.insert(key);
+            }
+        }
+        if grid_target.is_some() {
+            for (key, thumb) in &mut self.thumbs {
+                if !visible_keys.contains(key) {
+                    thumb.grid = None;
+                }
             }
         }
     }
@@ -1280,6 +1374,7 @@ impl App {
                         checksum,
                         proto,
                         aspect,
+                        grid: None,
                     },
                 );
                 Some(video)
@@ -1288,6 +1383,35 @@ impl App {
                 self.status = format!("Thumbnail failed for {}: {error}", video.display_title());
                 self.failed_thumbs.insert(key.to_string());
                 None
+            }
+        }
+    }
+
+    fn ensure_grid_thumbnail(&mut self, key: &str, video: &Video, target: (u32, u32)) {
+        let Some(name) = video.thumb_path.as_deref() else {
+            return;
+        };
+        let path = self.config.thumb_file(name);
+        let Some(cached) = self.thumbs.get_mut(key) else {
+            return;
+        };
+        if cached
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.target == target)
+        {
+            return;
+        }
+        match load_grid_thumbnail(&self.picker, &path, target.0, target.1) {
+            Ok(proto) => {
+                cached.grid = Some(GridThumb { target, proto });
+            }
+            Err(error) => {
+                cached.grid = None;
+                self.status = format!(
+                    "Thumbnail crop failed for {}: {error}",
+                    video.display_title()
+                );
             }
         }
     }
@@ -1349,8 +1473,8 @@ impl App {
             let row = index / metrics.cols;
             let col = index % metrics.cols;
             let rel_row = row - self.top_row;
-            let cell_x = metrics.grid.x + (col as u16) * metrics.slot_w;
-            let cell_y = metrics.grid.y + (rel_row as u16) * metrics.slot_h;
+            let cell_x = metrics.grid.x + metrics.offset_x + (col as u16) * metrics.slot_w;
+            let cell_y = metrics.grid.y + metrics.offset_y + (rel_row as u16) * metrics.slot_h;
             if cell_x >= metrics.grid.right() || cell_y >= metrics.grid.bottom() {
                 continue;
             }
@@ -1384,13 +1508,19 @@ impl App {
             }
 
             if let Some(cached) = self.thumbs.get_mut(&key) {
-                let content = fit_content_rect(inner, cached.aspect, font.width, font.height);
-                if content.width == 0 || content.height == 0 {
-                    continue;
+                if let Some(grid) = cached.grid.as_mut() {
+                    let image =
+                        StatefulImage::<StatefulProtocol>::default().resize(Resize::Scale(None));
+                    frame.render_stateful_widget(image, inner, &mut grid.proto);
+                } else {
+                    let content = fit_content_rect(inner, cached.aspect, font.width, font.height);
+                    if content.width == 0 || content.height == 0 {
+                        continue;
+                    }
+                    let image =
+                        StatefulImage::<StatefulProtocol>::default().resize(Resize::Scale(None));
+                    frame.render_stateful_widget(image, content, &mut cached.proto);
                 }
-                let image =
-                    StatefulImage::<StatefulProtocol>::default().resize(Resize::Scale(None));
-                frame.render_stateful_widget(image, content, &mut cached.proto);
             } else {
                 let placeholder = if self.failed_thumbs.contains(&key) {
                     "[error]"
@@ -1432,33 +1562,49 @@ impl App {
         parts.join(" | ")
     }
 
-    fn music_status_line(&self) -> Option<String> {
+    fn music_status_line(&self, max_width: usize) -> Option<String> {
         let session = self.music.as_ref()?;
         let state = session.ipc.state();
         if state.idle_active {
-            return Some("Idle: mpv".to_string());
+            return Some(shorten_for_display("Idle: mpv", max_width));
         }
-        let state_text = if state.paused {
-            "Paused"
-        } else if state.path.is_some() {
-            "Playing"
-        } else {
-            "Starting"
-        };
+        if max_width == 0 {
+            return Some(String::new());
+        }
+        let icon = music_state_icon(session);
         let title = session
             .display_title()
             .map(String::as_str)
             .unwrap_or("unknown track");
         let detail = self.music_detail(session);
-        if detail.is_empty() {
-            Some(format!("{state_text}: {title}"))
+        let prefix = format!("{icon} ");
+        let suffix = if detail.is_empty() {
+            String::new()
         } else {
-            Some(format!("{state_text}: {title} | {detail}"))
+            format!(" | {detail}")
+        };
+        let prefix_len = prefix.chars().count();
+        let suffix_len = suffix.chars().count();
+        if prefix_len + suffix_len >= max_width {
+            if prefix_len >= max_width {
+                return Some(prefix.trim_end().chars().take(max_width).collect());
+            }
+            let budget = max_width - prefix_len;
+            let suffix_text = suffix.trim_start_matches(" | ");
+            return Some(format!(
+                "{prefix}{}",
+                shorten_for_display(suffix_text, budget)
+            ));
         }
+        let title_budget = max_width - prefix_len - suffix_len;
+        Some(format!(
+            "{prefix}{}{suffix}",
+            shorten_for_display(title, title_budget)
+        ))
     }
 
     fn draw_music_view(&mut self, frame: &mut Frame, area: Rect) {
-        let content = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+        let content = Rect::new(area.x, area.y, area.width, area.height);
         if content.width == 0 || content.height == 0 {
             return;
         }
@@ -1486,7 +1632,6 @@ impl App {
             return;
         };
 
-        let state = session.ipc.state();
         let current_key = session.display_key().cloned();
         let current_title = session
             .display_title()
@@ -1506,13 +1651,7 @@ impl App {
                 (title, is_current)
             })
             .collect();
-        let state_text = if state.paused {
-            "Paused"
-        } else if state.path.is_some() {
-            "Playing"
-        } else {
-            "Starting"
-        };
+        let state_icon = music_state_icon(session);
         let detail = self.music_detail(session);
 
         let show_queue = queue.len() > 1 && content.width >= 44;
@@ -1566,20 +1705,21 @@ impl App {
                 left_inner.width,
                 detail_height,
             );
+            let title = shorten_for_display(&current_title, left_inner.width as usize);
             let mut lines = vec![Line::from(Span::styled(
-                current_title,
+                title,
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ))];
             if detail_height > 1 {
                 let state_detail = if detail.is_empty() {
-                    state_text.to_string()
+                    state_icon.to_string()
                 } else {
-                    format!("{state_text} | {detail}")
+                    format!("{state_icon} | {detail}")
                 };
                 lines.push(Line::from(Span::styled(
-                    state_detail,
+                    shorten_for_display(&state_detail, left_inner.width as usize),
                     Style::default().fg(Color::Gray),
                 )));
             }
@@ -1617,12 +1757,15 @@ impl App {
                 .skip(start)
                 .take(height)
                 .map(|(index, (title, is_current))| {
-                    let label = format!(
-                        "{} {}. {}",
-                        if *is_current { ">" } else { " " },
-                        index + 1,
-                        title
-                    );
+                    let prefix = format!("{} {}. ", if *is_current { ">" } else { " " }, index + 1);
+                    let width = queue_inner.width as usize;
+                    let prefix_len = prefix.chars().count();
+                    let label = if prefix_len >= width {
+                        shorten_for_display(&prefix, width)
+                    } else {
+                        let title = shorten_for_display(title, width - prefix_len);
+                        format!("{prefix}{title}")
+                    };
                     let style = if *is_current {
                         Style::default()
                             .fg(Color::Yellow)
@@ -1641,96 +1784,158 @@ impl App {
         if self.music_mode && self.music_big_view {
             return;
         }
-        if TOP_HEIGHT.min(area.height) == 0 {
+        if TOP_HEIGHT.min(area.height) == 0 || area.width == 0 {
             return;
         }
-        let overlay_text = if self.overlay_names {
-            if self.music_mode && self.music_big_view {
-                self.music
-                    .as_ref()
-                    .and_then(|session| session.display_key())
-                    .and_then(|key| self.lib.get_video(key).ok().flatten())
-                    .map(|video| video_summary_text(&video))
-                    .unwrap_or_else(|| "Music view".to_string())
-            } else {
-                match self.items.get(self.current) {
-                    Some(video) => video_summary_text(video),
-                    None => "No videos".to_string(),
-                }
+        let margin = SIDE_MARGIN.min(area.width / 2);
+        let text_width = area.width.saturating_sub(margin * 2);
+        if text_width == 0 {
+            return;
+        }
+        let text_x = area.x + margin;
+        let title = if self.overlay_names {
+            match self.items.get(self.current) {
+                Some(video) => video.display_title(),
+                None => "No videos".to_string(),
             }
         } else {
             String::new()
         };
-        let rect = Rect::new(area.x, area.y, area.width, 1);
-        frame.render_widget(
-            Paragraph::new(Span::styled(overlay_text, Style::default().fg(Color::Cyan))),
-            rect,
+        let position = if self.items.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.current + 1, self.items.len())
+        };
+        let metrics = self.metrics(area);
+        let page_size = metrics.cols.max(1) * metrics.rows.max(1);
+        let (page, page_count) = if self.items.is_empty() {
+            (0, 0)
+        } else {
+            (
+                self.top_row / metrics.rows.max(1) + 1,
+                self.items.len().div_ceil(page_size),
+            )
+        };
+        let mut base = format!(
+            "[{position}] ✓ [{}] | ≡ [{page}/{page_count}]",
+            self.marked.len()
         );
+        if self.music_mode {
+            base.push_str(" | M");
+        }
+        let folder = if !self.query.trim().is_empty() {
+            self.query.trim().to_string()
+        } else {
+            self.config
+                .videos_root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.config.videos_root.display().to_string())
+        };
+        let sep = " | ";
+        let title_gap: u16 = if title.is_empty() { 0 } else { 2 };
+        let min_title = if title.is_empty() {
+            0
+        } else {
+            (text_width / 3).min(20).saturating_add(title_gap)
+        };
+        let max_right = text_width
+            .saturating_sub(min_title)
+            .max(base.chars().count().min(text_width as usize) as u16);
+        let base_len = base.chars().count();
+        let max_right_chars = max_right as usize;
+        let right = if folder.is_empty() || max_right_chars <= base_len + sep.len() + 3 {
+            shorten_for_display(&base, max_right_chars)
+        } else {
+            let folder_budget = max_right_chars.saturating_sub(base_len + sep.len());
+            format!("{base}{sep}{}", shorten_for_display(&folder, folder_budget))
+        };
+        let right_width = right.chars().count().min(text_width as usize) as u16;
+        let left_width = text_width
+            .saturating_sub(right_width)
+            .saturating_sub(title_gap);
+        if left_width > 0 && !title.is_empty() {
+            let left_area = Rect::new(text_x, area.y, left_width, 1);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    shorten_for_display(&title, left_width as usize),
+                    Style::default().fg(Color::Cyan),
+                )),
+                left_area,
+            );
+        }
+        if right_width > 0 {
+            let gap = if left_width > 0 && !title.is_empty() {
+                title_gap
+            } else {
+                0
+            };
+            let right_area = Rect::new(text_x + left_width + gap, area.y, right_width, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    right,
+                    Style::default().fg(Color::Gray),
+                )))
+                .alignment(Alignment::Right),
+                right_area,
+            );
+        }
     }
 
     fn draw_bottom(&self, frame: &mut Frame, area: Rect) {
-        let music_big_view = self.music_mode && self.music_big_view;
-        let bottom_height = if music_big_view {
-            1.min(area.height)
-        } else {
-            BOTTOM_HEIGHT.min(area.height)
-        };
-        let top = area.y + area.height - bottom_height;
-        let row = |index: u16| -> Option<Rect> {
-            if index < bottom_height {
-                Some(Rect::new(area.x, top + index, area.width, 1))
-            } else {
-                None
-            }
-        };
-
-        if !music_big_view && let Some(rect) = row(0) {
-            let status = if self.scan_rx.is_some() {
-                if self.status == "Scan already running" {
-                    self.status.clone()
-                } else {
-                    format!("Scanning {}...", self.config.videos_root.display())
-                }
-            } else if self.clipboard_rx.is_some()
-                || self.import_rx.is_some()
-                || self.download_rx.is_some()
-            {
-                self.status.clone()
-            } else if let Some((notice, until)) = &self.status_notice {
-                if self.status == *notice && Instant::now() < *until {
-                    notice.clone()
-                } else {
-                    self.music_status_line()
-                        .unwrap_or_else(|| self.status.clone())
-                }
-            } else {
-                self.music_status_line()
-                    .unwrap_or_else(|| self.status.clone())
-            };
-            if !status.is_empty() {
-                frame.render_widget(
-                    Paragraph::new(Span::styled(status, Style::default().fg(Color::Yellow))),
-                    rect,
-                );
-            }
+        if self.music_mode && self.music_big_view {
+            return;
         }
-        if let Some(rect) = row(if music_big_view { 0 } else { 1 }) {
-            let position = if self.items.is_empty() {
-                "0/0".to_string()
+        let bottom_height = BOTTOM_HEIGHT.min(area.height);
+        if bottom_height == 0 {
+            return;
+        }
+        let margin = SIDE_MARGIN.min(area.width / 2);
+        let text_width = area.width.saturating_sub(margin * 2);
+        if text_width == 0 {
+            return;
+        }
+        let rect = Rect::new(
+            area.x + margin,
+            area.y + area.height - bottom_height,
+            text_width,
+            1,
+        );
+        let fallback_status = || {
+            if self.status.trim().is_empty() {
+                "No videos playing".to_string()
             } else {
-                format!("{}/{}", self.current + 1, self.items.len())
-            };
-            let mut line = format!(
-                "[{position}] marked {} | {}px | sort: newest | root: {}",
-                self.marked.len(),
-                self.thumb_size,
-                self.config.videos_root.display()
-            );
-            if !self.query.trim().is_empty() {
-                line.push_str(&format!(" | folder: {}", self.query.trim()));
+                self.status.clone()
             }
+        };
+        let status = if self.scan_rx.is_some() {
+            if self.status == "Scan already running" {
+                self.status.clone()
+            } else {
+                format!("Scanning {}...", self.config.videos_root.display())
+            }
+        } else if self.clipboard_rx.is_some()
+            || self.import_rx.is_some()
+            || self.download_rx.is_some()
+        {
+            self.status.clone()
+        } else if let Some((notice, until)) = &self.status_notice {
+            if self.status == *notice && Instant::now() < *until {
+                notice.clone()
+            } else {
+                self.music_status_line(text_width as usize)
+                    .unwrap_or_else(fallback_status)
+            }
+        } else {
+            self.music_status_line(text_width as usize)
+                .unwrap_or_else(fallback_status)
+        };
+        if !status.is_empty() {
             frame.render_widget(
-                Paragraph::new(Span::styled(line, Style::default().fg(Color::Gray))),
+                Paragraph::new(Span::styled(
+                    shorten_for_display(&status, text_width as usize),
+                    Style::default().fg(Color::Yellow),
+                )),
                 rect,
             );
         }
@@ -1785,12 +1990,12 @@ impl App {
 
     fn draw_help(&self, frame: &mut Frame, area: Rect) {
         let lines: Vec<Line<'static>> = vec![
-            Line::from("Movement      h/j/k/l or arrow keys"),
+            Line::from("Movement      h/j/k/l or arrows; Shift+h/l previous/next page"),
             Line::from("Mark          Space toggle, Shift+Space/A select all"),
             Line::from("Play          Enter selected/marked, Shift+Enter separate mpv"),
             Line::from("Music mode    m toggle, Enter play selection as audio"),
             Line::from(
-                "Music keys    p pause, Shift+p close mpv, 0/9 volume, Shift+arrows queue, Shift+h/l seek 5s",
+                "Music keys    p pause, Shift+p close mpv, 0/9 volume, ,/. seek 5s, Shift+arrows queue",
             ),
             Line::from("Music view    Tab big now-playing view and playlist queue"),
             Line::from("Folders       / fuzzy-find folders, Shift+m move/assign to folder"),
@@ -1798,7 +2003,7 @@ impl App {
             Line::from("Download      Shift+u selected/current online video"),
             Line::from("Browser       Alt+Enter open URL in Firefox"),
             Line::from("Details       i video information"),
-            Line::from("Size          + / - thumbnail size"),
+            Line::from("Rows          + / - more / fewer thumbnail rows"),
             Line::from("Scan          s rescan videos folder"),
             Line::from("Overlay       Alt+t cycle title overlay"),
             Line::from("Hide          d hide for this session"),
@@ -1826,18 +2031,20 @@ impl App {
             Span::styled("_", Style::default().fg(Color::Yellow)),
         ]);
         let mut lines: Vec<Line<'static>> = vec![input, Line::from("")];
+        let window = 10usize;
+        let all_option = usize::from(self.search_input.trim().is_empty());
+        lines.push(Line::from(Span::styled(
+            format!("{} folder(s)", entries.len().saturating_sub(all_option)),
+            Style::default().fg(Color::Gray),
+        )));
+        let mut shown = 0usize;
         if entries.is_empty() {
             lines.push(Line::from(Span::styled(
                 "No matching folders",
                 Style::default().fg(Color::Gray),
             )));
+            shown = 1;
         } else {
-            let all_option = usize::from(self.search_input.trim().is_empty());
-            lines.push(Line::from(Span::styled(
-                format!("{} folder(s)", entries.len().saturating_sub(all_option)),
-                Style::default().fg(Color::Gray),
-            )));
-            let window = 10usize;
             let start = selected
                 .saturating_sub(window / 2)
                 .min(entries.len().saturating_sub(window));
@@ -1861,7 +2068,11 @@ impl App {
                     Style::default().fg(Color::White)
                 };
                 lines.push(Line::from(Span::styled(text, style)));
+                shown += 1;
             }
+        }
+        for _ in shown..window {
+            lines.push(Line::from(""));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1892,18 +2103,21 @@ impl App {
             ]),
             Line::from(""),
         ];
+        let window = 12usize;
+        let mut shown = 0usize;
         if let Err(error) = parse_folder_path(self.move_folder_input.trim()) {
             lines.push(Line::from(Span::styled(
                 format!("Invalid folder: {error}"),
                 Style::default().fg(Color::Red),
             )));
+            shown = 1;
         } else if entries.is_empty() {
             lines.push(Line::from(Span::styled(
                 "No matching folders; type a new relative folder path",
                 Style::default().fg(Color::Gray),
             )));
+            shown = 1;
         } else {
-            let window = 12usize;
             let start = selected
                 .saturating_sub(window / 2)
                 .min(entries.len().saturating_sub(window));
@@ -1922,7 +2136,11 @@ impl App {
                     Style::default().fg(Color::White)
                 };
                 lines.push(Line::from(Span::styled(text, style)));
+                shown += 1;
             }
+        }
+        for _ in shown..window {
+            lines.push(Line::from(""));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1974,6 +2192,8 @@ impl App {
             Span::styled("_", Style::default().fg(Color::Yellow)),
         ]);
         let mut lines: Vec<Line<'static>> = vec![input, Line::from("")];
+        let window = 12usize;
+        let mut shown = 0usize;
         if filtered.is_empty() {
             lines.push(Line::from(Span::styled(
                 "No matching clipboard URLs",
@@ -1988,7 +2208,6 @@ impl App {
                 ),
                 Style::default().fg(Color::Gray),
             )));
-            let window = 12usize;
             let start = selected
                 .saturating_sub(window / 2)
                 .min(filtered.len().saturating_sub(window));
@@ -2012,7 +2231,11 @@ impl App {
                     format!("{marker} {check} {url}"),
                     style,
                 )));
+                shown += 1;
             }
+        }
+        for _ in shown..window {
+            lines.push(Line::from(""));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -2032,13 +2255,19 @@ impl App {
         ];
         let raw_lines: Vec<&str> = self.url_list_input.split('\n').collect();
         let total = raw_lines.len();
-        let start = total.saturating_sub(18);
+        let window = 18usize;
+        let start = total.saturating_sub(window);
+        let mut shown = 0usize;
         for (offset, line) in raw_lines.iter().enumerate().skip(start) {
             if offset + 1 == total {
                 lines.push(Line::from(format!("{line}_")));
             } else {
                 lines.push(Line::from((*line).to_string()));
             }
+            shown += 1;
+        }
+        for _ in shown..window {
+            lines.push(Line::from(""));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -2442,7 +2671,7 @@ impl App {
                     self.needs_clear = true;
                     return;
                 }
-                KeyCode::Enter if !alt && !ctrl => {
+                KeyCode::Enter if !alt && !ctrl && !self.music_big_view => {
                     self.start_music();
                     return;
                 }
@@ -2466,11 +2695,11 @@ impl App {
                     self.music_volume(-5);
                     return;
                 }
-                KeyCode::Char('h') | KeyCode::Char('H') if shift && !alt && !ctrl => {
+                KeyCode::Char(',') if !alt && !ctrl => {
                     self.music_seek(-5.0);
                     return;
                 }
-                KeyCode::Char('l') | KeyCode::Char('L') if shift && !alt && !ctrl => {
+                KeyCode::Char('.') if !alt && !ctrl => {
                     self.music_seek(5.0);
                     return;
                 }
@@ -2493,8 +2722,33 @@ impl App {
                 _ => {}
             }
         }
+        if self.music_mode && self.music_big_view {
+            match key.code {
+                KeyCode::Char('?') if !alt && !ctrl => self.open_help(),
+                KeyCode::Char('m') if !alt && !ctrl => self.toggle_music_mode(),
+                KeyCode::Char('q') | KeyCode::Esc if !alt && !ctrl => self.should_quit = true,
+                _ => {}
+            }
+            return;
+        }
 
         match key.code {
+            KeyCode::Char(c)
+                if !alt
+                    && !ctrl
+                    && c.eq_ignore_ascii_case(&'h')
+                    && (shift || c.is_ascii_uppercase()) =>
+            {
+                self.move_page(area, -1);
+            }
+            KeyCode::Char(c)
+                if !alt
+                    && !ctrl
+                    && c.eq_ignore_ascii_case(&'l')
+                    && (shift || c.is_ascii_uppercase()) =>
+            {
+                self.move_page(area, 1);
+            }
             KeyCode::Char(c) if alt && !ctrl => {
                 if c.eq_ignore_ascii_case(&'t') {
                     self.cycle_overlay();
@@ -2522,8 +2776,8 @@ impl App {
                 'k' => self.move_up(area),
                 'l' => self.move_right(area),
                 'A' => self.toggle_all(),
-                '+' | '=' => self.change_size(self.config.thumb_step as i32),
-                '-' => self.change_size(-(self.config.thumb_step as i32)),
+                '+' | '=' => self.change_rows(area, 1),
+                '-' => self.change_rows(area, -1),
                 's' => self.start_scan(),
                 'I' => self.open_online_menu(),
                 'U' => self.open_download_popup(),
@@ -2575,32 +2829,58 @@ impl App {
     }
 
     fn move_up(&mut self, area: Rect) {
-        let cols = self.metrics(area).cols;
-        if self.current >= cols {
+        let metrics = self.metrics(area);
+        let cols = metrics.cols.max(1);
+        let page_start = self.top_row.saturating_mul(cols);
+        if self.current >= page_start.saturating_add(cols) {
             self.current -= cols;
         }
     }
 
     fn move_down(&mut self, area: Rect) {
-        let cols = self.metrics(area).cols;
-        if self.current + cols < self.items.len() {
-            self.current += cols;
+        let metrics = self.metrics(area);
+        let cols = metrics.cols.max(1);
+        let page_end = (self.top_row + metrics.rows.max(1)).saturating_mul(cols);
+        let next = self.current.saturating_add(cols);
+        if next < self.items.len() && next < page_end {
+            self.current = next;
         }
     }
 
-    fn change_size(&mut self, delta: i32) {
-        let min = self.config.min_thumb_size;
-        let new_size = if delta >= 0 {
-            self.thumb_size.saturating_add(delta as u16)
+    fn move_page(&mut self, area: Rect, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let metrics = self.metrics(area);
+        let page_size = metrics.cols.max(1) * metrics.rows.max(1);
+        let max_page = (self.items.len() - 1) / page_size;
+        let current_page = self.current / page_size;
+        let target = if delta >= 0 {
+            current_page.saturating_add(delta as usize).min(max_page)
         } else {
-            self.thumb_size.saturating_sub((-delta) as u16).max(min)
+            current_page.saturating_sub((-delta) as usize)
+        };
+        if target == current_page {
+            return;
         }
-        .max(min);
-        if new_size != self.thumb_size {
-            self.thumb_size = new_size;
-            self.needs_clear = true;
-            self.status = format!("Thumbnail size: {}px", self.thumb_size);
+        self.current = target.saturating_mul(page_size);
+        self.top_row = target.saturating_mul(metrics.rows);
+        self.needs_clear = true;
+    }
+
+    fn change_rows(&mut self, area: Rect, delta: i32) {
+        let current = self.metrics(area).rows;
+        let max = self.max_grid_rows(area).max(1);
+        let new = if delta >= 0 {
+            current.saturating_add(delta as usize).min(max)
+        } else {
+            current.saturating_sub((-delta) as usize).max(1)
+        };
+        if new == current {
+            return;
         }
+        self.grid_rows = new;
+        self.needs_clear = true;
     }
 
     fn toggle_mark(&mut self) {
@@ -3336,20 +3616,6 @@ impl App {
     }
 }
 
-fn video_summary_text(video: &Video) -> String {
-    let mut text = video.display_title();
-    if let Some(duration) = video.duration {
-        text.push_str(&format!(" | {}", media::format_duration(duration)));
-    }
-    if let (Some(width), Some(height)) = (video.width, video.height) {
-        text.push_str(&format!(" | {width}x{height}"));
-    }
-    if let Some(codec) = video.codec.as_deref() {
-        text.push_str(&format!(" | {codec}"));
-    }
-    text
-}
-
 fn normalize_local_path(path: &str) -> String {
     std::fs::canonicalize(path)
         .map(|path| path.to_string_lossy().into_owned())
@@ -3529,6 +3795,87 @@ fn border_visual(current: bool, marked: bool, playing: bool) -> (Color, BorderTy
     (color, border_type, current)
 }
 
+#[allow(deprecated)]
+fn normalize_picker_font(picker: Picker) -> Picker {
+    let reported = picker.font_size();
+    let Ok(window) = ratatui::crossterm::terminal::window_size() else {
+        return picker;
+    };
+    if window.columns == 0 || window.rows == 0 || window.width == 0 || window.height == 0 {
+        return picker;
+    }
+    let width = ((window.width as u32 + window.columns as u32 / 2) / window.columns as u32)
+        .clamp(1, u16::MAX as u32) as u16;
+    let height = ((window.height as u32 + window.rows as u32 / 2) / window.rows as u32)
+        .clamp(1, u16::MAX as u32) as u16;
+    if reported.width == width && reported.height == height {
+        return picker;
+    }
+    let protocol = picker.protocol_type();
+    let mut fixed = Picker::from_fontsize(FontSize::new(width, height));
+    fixed.set_protocol_type(protocol);
+    fixed
+}
+
+fn fit_square_cells(max_w_px: u32, max_h_px: u32, font_w: u16, font_h: u16) -> (u16, u16) {
+    let fw = font_w.max(1) as u32;
+    let fh = font_h.max(1) as u32;
+    let max_cols = (max_w_px / fw).max(1).min(u16::MAX as u32);
+    let max_rows = (max_h_px / fh).max(1).min(u16::MAX as u32);
+    let mut best: Option<(i64, u32, u32, u32, u32)> = None;
+    for cols in 1..=max_cols {
+        let width = cols * fw;
+        let ideal_rows = ((width + fh / 2) / fh).clamp(1, max_rows);
+        let start = ideal_rows.saturating_sub(1).max(1);
+        let end = ideal_rows.saturating_add(1).min(max_rows);
+        for rows in start..=end {
+            let height = rows * fh;
+            let short = width.min(height);
+            let diff = width.abs_diff(height);
+            let score = short as i64 * 4 - diff as i64 * 12;
+            let candidate = (score, short, diff, cols, rows);
+            if best.is_none_or(|current| {
+                (candidate.0, candidate.1) > (current.0, current.1)
+                    || ((candidate.0, candidate.1) == (current.0, current.1)
+                        && candidate.2 < current.2)
+            }) {
+                best = Some(candidate);
+            }
+        }
+    }
+    let (_, _, _, cols, rows) = best.unwrap_or((0, 0, 0, 1, 1));
+    (cols as u16, rows as u16)
+}
+
+fn square_image_cells(target_px: u16, font_w: u16, font_h: u16) -> (u16, u16) {
+    let fw = font_w.max(1) as u32;
+    let fh = font_h.max(1) as u32;
+    let target = target_px.max(1) as u32;
+    let approx_cols = ((target + fw / 2) / fw).max(1);
+    let start = approx_cols.saturating_sub(4).max(1);
+    let end = approx_cols.saturating_add(4);
+    let mut best: Option<(u32, u32, u32, u32)> = None;
+    for cols in start..=end {
+        let width = cols * fw;
+        let approx_rows = ((width + fh / 2) / fh).max(1);
+        for rows in approx_rows.saturating_sub(1).max(1)..=approx_rows.saturating_add(1) {
+            let height = rows * fh;
+            let pixel_diff = width.abs_diff(height);
+            let size_diff = width.max(height).abs_diff(target);
+            if best.is_none_or(|(best_diff, best_size, _, _)| {
+                (pixel_diff, size_diff) < (best_diff, best_size)
+            }) {
+                best = Some((pixel_diff, size_diff, cols, rows));
+            }
+        }
+    }
+    let (_, _, cols, rows) = best.unwrap_or((0, 0, approx_cols, 1));
+    (
+        cols.min(u16::MAX as u32) as u16,
+        rows.min(u16::MAX as u32) as u16,
+    )
+}
+
 fn fit_content_rect(area: Rect, aspect: f64, font_w: u16, font_h: u16) -> Rect {
     if area.width == 0 || area.height == 0 {
         return Rect::new(area.x, area.y, 0, 0);
@@ -3559,30 +3906,62 @@ fn fit_content_rect(area: Rect, aspect: f64, font_w: u16, font_h: u16) -> Rect {
     )
 }
 
-fn load_thumbnail(
-    picker: &Picker,
-    path: &Path,
-) -> std::result::Result<(StatefulProtocol, f64), String> {
+fn decode_thumbnail(path: &Path) -> std::result::Result<DynamicImage, String> {
     let reader = image::ImageReader::open(path).map_err(|error| format!("open: {error}"))?;
     let reader = reader
         .with_guessed_format()
         .map_err(|error| format!("format: {error}"))?;
-    let image = reader
-        .decode()
-        .map_err(|error| format!("decode: {error}"))?;
+    reader.decode().map_err(|error| format!("decode: {error}"))
+}
+
+fn load_thumbnail(
+    picker: &Picker,
+    path: &Path,
+) -> std::result::Result<(StatefulProtocol, f64), String> {
+    let image = decode_thumbnail(path)?;
     let aspect = image.width() as f64 / image.height().max(1) as f64;
     Ok((picker.new_resize_protocol(image), aspect))
+}
+
+fn load_grid_thumbnail(
+    picker: &Picker,
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> std::result::Result<StatefulProtocol, String> {
+    let image = decode_thumbnail(path)?;
+    let cropped = image.resize_to_fill(
+        width.max(1),
+        height.max(1),
+        image::imageops::FilterType::Triangle,
+    );
+    Ok(picker.new_resize_protocol(cropped))
 }
 
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("").trim()
 }
 
+fn music_state_icon(session: &MusicSession) -> &'static str {
+    let state = session.ipc.state();
+    if state.paused {
+        "||"
+    } else if state.path.is_some() {
+        "▶"
+    } else {
+        "…"
+    }
+}
+
 fn shorten_for_display(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+    let count = text.chars().count();
+    if count <= max_chars {
         return text.to_string();
     }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
     out.push_str("...");
     out
 }
