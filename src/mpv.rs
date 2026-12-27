@@ -345,6 +345,18 @@ impl MpvIpc {
         self.send_command(json!(["set_property", "pause", false]))
     }
 
+    pub fn append_playlist(&mut self, paths: &[String]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.send_command(json!(["set_property", "vid", "no"]))?;
+        for (index, path) in paths.iter().enumerate() {
+            let mode = if index == 0 { "append-play" } else { "append" };
+            self.send_command(json!(["loadfile", path, mode]))?;
+        }
+        Ok(())
+    }
+
     pub fn toggle_pause(&mut self) -> Result<()> {
         self.send_command(json!(["cycle", "pause"]))
     }
