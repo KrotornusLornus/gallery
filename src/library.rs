@@ -501,6 +501,13 @@ impl Library {
         Ok(changed)
     }
 
+    pub fn delete_video(&mut self, key: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM videos WHERE key = ?1", params![key])?;
+        Ok(changed > 0)
+    }
+
     pub fn remove_location(&mut self, key: &str, path: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
         let existing_primary: Option<i64> = tx

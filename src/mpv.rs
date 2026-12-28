@@ -369,6 +369,15 @@ impl MpvIpc {
         self.send_command(json!(["playlist-prev"]))
     }
 
+    pub fn set_playlist_shuffled(&mut self, shuffle: bool) -> Result<()> {
+        let command = if shuffle {
+            "playlist-shuffle"
+        } else {
+            "playlist-unshuffle"
+        };
+        self.send_command(json!([command]))
+    }
+
     pub fn move_track(&mut self, delta: i64) -> Result<bool> {
         let old = self.state.playlist_pos;
         let target = old + delta;

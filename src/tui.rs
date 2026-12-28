@@ -29,11 +29,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const TOP_HEIGHT: u16 = 1;
 const GAP_X: u16 = 0;
 const GAP_Y: u16 = 0;
 const SIDE_MARGIN: u16 = 2;
+const DEFAULT_GRID_ROWS: usize = 3;
+const VIDEO_DEFAULT_FILTER: &str = "!xxx !music";
+const MUSIC_DEFAULT_FOLDER: &str = "music";
+const FILTER_MENU_ENTRIES: usize = 4;
+const PLAYING_COLOR: Color = Color::Green;
+const PLAYLIST_COLOR: Color = Color::Cyan;
+const DELETE_MENU_ENTRIES: [&str; 4] = [
+    "Everything (record+thumb+file)",
+    "Metadata + thumbnail",
+    "Local video only",
+    "Cancel",
+];
 
 struct CachedThumb {
     checksum: Option<String>,
@@ -50,11 +63,59 @@ struct GridThumb {
 
 struct MusicPanelMetrics {
     sidebar: Rect,
-    now_height: u16,
-    queue_height: u16,
     cover_cols: u16,
     cover_rows: u16,
     cover_side_px: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FolderFilter {
+    folder: String,
+    terms: Vec<String>,
+}
+
+impl FolderFilter {
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let (folder_part, rest) = match trimmed.find('!') {
+            Some(index) => (&trimmed[..index], &trimmed[index..]),
+            None => (trimmed, ""),
+        };
+        let folder = folder_part.trim().trim_matches('/').trim().to_string();
+        let mut terms = Vec::new();
+        for token in rest.split_whitespace() {
+            if let Some(term) = token.strip_prefix('!') {
+                let term = term.trim();
+                if !term.is_empty() {
+                    terms.push(term.to_string());
+                }
+            }
+        }
+        Self { folder, terms }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.folder.is_empty() && self.terms.is_empty()
+    }
+
+    fn to_filter_string(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.folder.is_empty() {
+            parts.push(self.folder.clone());
+        }
+        for term in &self.terms {
+            parts.push(format!("!{term}"));
+        }
+        parts.join(" ")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VideoFilters {
+    oldest_first: bool,
+    only_url: bool,
+    only_local: bool,
+    missing_local: bool,
 }
 
 struct FolderFinderEntry {
@@ -237,13 +298,20 @@ struct DownloadTarget {
     key: String,
     url: String,
     title: String,
-    folder: Option<String>,
 }
 
 struct DownloadPopup {
     targets: Vec<DownloadTarget>,
     quality_index: usize,
-    destination: String,
+}
+
+#[derive(Clone, Default)]
+struct ModeStateSnapshot {
+    query: String,
+    marked: HashSet<String>,
+    current_key: Option<String>,
+    top_row: usize,
+    filters: VideoFilters,
 }
 
 struct MoveFolderEntry {
@@ -263,6 +331,8 @@ struct DownloadSummary {
     failed: Vec<(String, String)>,
     destinations: Vec<PathBuf>,
     quality: Option<u32>,
+    succeeded_keys: Vec<String>,
+    music_mode: bool,
 }
 
 enum RecordMove {
@@ -407,6 +477,7 @@ struct App {
     show_help: bool,
     search_open: bool,
     search_input: String,
+    search_cursor: usize,
     folder_index: usize,
     folders: Vec<String>,
     query: String,
@@ -417,6 +488,7 @@ struct App {
     players: Vec<Player>,
     music: Option<MusicSession>,
     music_mode: bool,
+    music_random: bool,
     scan_rx: Option<Receiver<std::result::Result<import::ScanSummary, String>>>,
     clipboard_rx: Option<Receiver<std::result::Result<Vec<String>, String>>>,
     import_rx: Option<Receiver<std::result::Result<ImportSummary, String>>>,
@@ -431,6 +503,14 @@ struct App {
     move_folder_input: String,
     move_folder_index: usize,
     move_folder_targets: Vec<String>,
+    delete_menu_open: bool,
+    delete_menu_index: usize,
+    delete_menu_targets: Vec<String>,
+    filters: VideoFilters,
+    filter_menu_open: bool,
+    filter_menu_index: usize,
+    saved_video_state: Option<ModeStateSnapshot>,
+    saved_music_state: Option<ModeStateSnapshot>,
     status: String,
     needs_clear: bool,
     should_quit: bool,
@@ -452,16 +532,18 @@ impl App {
             show_help: false,
             search_open: false,
             search_input: String::new(),
+            search_cursor: 0,
             folder_index: 0,
             folders: Vec::new(),
-            query: String::new(),
+            query: VIDEO_DEFAULT_FILTER.to_string(),
             total_visible: 0,
-            grid_rows: 0,
+            grid_rows: DEFAULT_GRID_ROWS,
             thumbs: HashMap::new(),
             failed_thumbs: HashSet::new(),
             players: Vec::new(),
             music: None,
             music_mode: false,
+            music_random: false,
             scan_rx: None,
             clipboard_rx: None,
             import_rx: None,
@@ -476,6 +558,17 @@ impl App {
             move_folder_input: String::new(),
             move_folder_index: 0,
             move_folder_targets: Vec::new(),
+            delete_menu_open: false,
+            delete_menu_index: 0,
+            delete_menu_targets: Vec::new(),
+            filters: VideoFilters::default(),
+            filter_menu_open: false,
+            filter_menu_index: 0,
+            saved_video_state: None,
+            saved_music_state: Some(ModeStateSnapshot {
+                query: MUSIC_DEFAULT_FOLDER.to_string(),
+                ..Default::default()
+            }),
             status: String::new(),
             needs_clear: false,
             should_quit: false,
@@ -510,9 +603,25 @@ impl App {
             .into_iter()
             .filter(|video| available.contains(&video.key))
             .collect();
-        let folder_filter = self.query.trim();
+        let folder_filter = FolderFilter::parse(&self.query);
         if !folder_filter.is_empty() {
-            items.retain(|video| video_in_folder(video, folder_filter, &videos_root));
+            items.retain(|video| video_matches_filter(video, &folder_filter, &videos_root));
+        }
+        let filters = self.filters;
+        items.retain(|video| video_matches_filters(video, filters));
+        if filters.oldest_first {
+            items.sort_by(|left, right| {
+                left.updated_at
+                    .cmp(&right.updated_at)
+                    .then_with(|| left.key.cmp(&right.key))
+            });
+        } else {
+            items.sort_by(|left, right| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| left.key.cmp(&right.key))
+            });
         }
         self.items = items;
         self.marked.retain(|key| available.contains(key));
@@ -682,6 +791,12 @@ impl App {
                             ));
                         }
                         self.show_notice(status);
+                        if !summary.succeeded_keys.is_empty() {
+                            self.remove_marked_keys_for_mode(
+                                summary.music_mode,
+                                &summary.succeeded_keys,
+                            );
+                        }
                         self.failed_thumbs.clear();
                         let before = self.grid_signature();
                         if let Err(error) = self.refresh() {
@@ -713,12 +828,10 @@ impl App {
         self.online_menu_open = true;
         self.online_menu_index = 0;
         self.status = "URL import: choose a source".to_string();
-        self.needs_clear = true;
     }
 
     fn choose_online_menu(&mut self, option: usize) {
         self.online_menu_open = false;
-        self.needs_clear = true;
         if option == 0 {
             if self.clipboard_rx.is_some() {
                 self.status = "Clipboard read already running".to_string();
@@ -766,8 +879,8 @@ impl App {
         let count = urls.len();
         let config = self.config.clone();
         let folder = {
-            let filter = self.query.trim();
-            (!filter.is_empty()).then(|| filter.to_string())
+            let parsed = FolderFilter::parse(&self.query);
+            (!parsed.folder.is_empty()).then_some(parsed.folder)
         };
         let (sender, receiver) = mpsc::channel();
         self.import_rx = Some(receiver);
@@ -826,10 +939,6 @@ impl App {
                         key: video.key.clone(),
                         url: url.to_string(),
                         title: video.display_title(),
-                        folder: video
-                            .folder
-                            .as_deref()
-                            .and_then(|raw| parse_folder_path(raw).ok().flatten()),
                     })
             })
             .collect();
@@ -841,19 +950,6 @@ impl App {
             };
             return;
         }
-        let resolved: Vec<PathBuf> = targets
-            .iter()
-            .map(|target| download_destination(&self.config, target.folder.as_deref()))
-            .collect();
-        let same_destination = resolved.windows(2).all(|pair| pair[0] == pair[1]);
-        let destination = if same_destination {
-            resolved
-                .first()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
         let quality_index = online::DOWNLOAD_QUALITY_PRESETS
             .iter()
             .position(|height| *height == Some(online::DOWNLOAD_DEFAULT_HEIGHT))
@@ -861,10 +957,8 @@ impl App {
         self.download_popup = Some(DownloadPopup {
             targets,
             quality_index,
-            destination,
         });
-        self.status = "Download: choose quality and destination".to_string();
-        self.needs_clear = true;
+        self.status = "Download: choose quality".to_string();
     }
 
     fn start_downloads(&mut self, popup: DownloadPopup) {
@@ -876,22 +970,10 @@ impl App {
             .get(popup.quality_index)
             .copied()
             .unwrap_or(Some(online::DOWNLOAD_DEFAULT_HEIGHT));
-        let destination_override = if popup.destination.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(popup.destination.trim()))
-        };
         let config = self.config.clone();
-        let resolved_destinations: Vec<PathBuf> = popup
-            .targets
-            .iter()
-            .map(|target| {
-                destination_override
-                    .clone()
-                    .unwrap_or_else(|| download_destination(&config, target.folder.as_deref()))
-            })
-            .collect();
-        let destination_text = summarize_destinations(&resolved_destinations);
+        let music_mode = self.music_mode;
+        let destination = config.videos_root.clone();
+        let destination_text = destination.display().to_string();
         let target_count = popup.targets.len();
         let (sender, receiver) = mpsc::channel();
         self.download_rx = Some(receiver);
@@ -905,20 +987,13 @@ impl App {
                 let mut summary = DownloadSummary {
                     succeeded: 0,
                     failed: Vec::new(),
-                    destinations: Vec::new(),
+                    destinations: vec![destination.clone()],
                     quality,
+                    succeeded_keys: Vec::new(),
+                    music_mode,
                 };
                 for target in popup.targets {
-                    let destination = destination_override
-                        .clone()
-                        .unwrap_or_else(|| download_destination(&config, target.folder.as_deref()));
-                    if !summary
-                        .destinations
-                        .iter()
-                        .any(|existing| existing == &destination)
-                    {
-                        summary.destinations.push(destination.clone());
-                    }
+                    let key = target.key.clone();
                     let outcome =
                         online::download_online_video(&config, &target.url, quality, &destination)
                             .and_then(|path| {
@@ -928,18 +1003,16 @@ impl App {
                                     &path,
                                     &target.key,
                                 )?;
-                                let folder = folder_for_download_destination(&config, &destination);
-                                if imported.video.folder.as_deref() != folder.as_deref() {
-                                    library.set_video_folder(
-                                        &target.key,
-                                        folder.as_deref(),
-                                        now_unix(),
-                                    )?;
+                                if imported.video.folder.is_some() {
+                                    library.set_video_folder(&target.key, None, now_unix())?;
                                 }
                                 Ok(imported)
                             });
                     match outcome {
-                        Ok(_) => summary.succeeded += 1,
+                        Ok(_) => {
+                            summary.succeeded += 1;
+                            summary.succeeded_keys.push(key);
+                        }
                         Err(error) => {
                             summary.failed.push((target.title, format!("{error:#}")));
                         }
@@ -1087,14 +1160,27 @@ impl App {
         let mut moved = 0usize;
         let mut assigned = 0usize;
         let mut unchanged = 0usize;
+        let mut succeeded_keys = Vec::new();
         let mut failed: Vec<(String, String)> = Vec::new();
         for key in keys {
             match self.move_video_to_folder(key, target.as_deref()) {
-                Ok(RecordMove::Moved) => moved += 1,
-                Ok(RecordMove::Assigned) => assigned += 1,
-                Ok(RecordMove::Unchanged) => unchanged += 1,
+                Ok(RecordMove::Moved) => {
+                    moved += 1;
+                    succeeded_keys.push(key.clone());
+                }
+                Ok(RecordMove::Assigned) => {
+                    assigned += 1;
+                    succeeded_keys.push(key.clone());
+                }
+                Ok(RecordMove::Unchanged) => {
+                    unchanged += 1;
+                    succeeded_keys.push(key.clone());
+                }
                 Err(error) => failed.push((key.clone(), format!("{error:#}"))),
             }
+        }
+        for key in &succeeded_keys {
+            self.marked.remove(key);
         }
         if let Err(error) = self.refresh() {
             self.status = format!("Refresh failed: {error:#}");
@@ -1240,19 +1326,15 @@ impl App {
     fn music_panel_metrics(&self, area: Rect) -> MusicPanelMetrics {
         let sidebar = self.music_sidebar_rect(area);
         let font = self.picker.font_size();
-        let inner_width = sidebar.width.saturating_sub(2).max(1);
-        let now_overhead = 4u16;
+        let inner_width = sidebar.width.max(1);
+        let now_overhead = 5u16;
         let queue_min_height = 7u16;
-        let (cover_cols, cover_rows, now_height) =
-            if sidebar.height >= now_overhead + 1 + queue_min_height {
-                let max_cover_rows = sidebar.height - now_overhead - queue_min_height;
-                let (cols, rows) =
-                    music_cover_cells(inner_width, max_cover_rows, font.width, font.height);
-                (cols, rows, now_overhead + rows)
-            } else {
-                (0, 0, now_overhead.min(sidebar.height))
-            };
-        let queue_height = sidebar.height.saturating_sub(now_height);
+        let (cover_cols, cover_rows) = if sidebar.height >= now_overhead + 1 + queue_min_height {
+            let max_cover_rows = sidebar.height - now_overhead - queue_min_height;
+            music_cover_cells(inner_width, max_cover_rows, font.width, font.height)
+        } else {
+            (0, 0)
+        };
         let cover_side_px = if cover_cols > 0 && cover_rows > 0 {
             (cover_cols as u32 * font.width.max(1) as u32)
                 .min(cover_rows as u32 * font.height.max(1) as u32)
@@ -1261,8 +1343,6 @@ impl App {
         };
         MusicPanelMetrics {
             sidebar,
-            now_height,
-            queue_height,
             cover_cols,
             cover_rows,
             cover_side_px,
@@ -1337,20 +1417,7 @@ impl App {
     }
 
     fn default_grid_rows(&self, area: Rect) -> usize {
-        let grid = self.gallery_area(area);
-        let font = self.picker.font_size();
-        let (_, inner_h) = square_image_cells(
-            self.config.thumb_size,
-            font.width.max(1),
-            font.height.max(1),
-        );
-        let box_h = inner_h.saturating_add(2).max(3);
-        let rows = if grid.height == 0 {
-            1
-        } else {
-            ((grid.height.saturating_add(GAP_Y) / box_h.saturating_add(GAP_Y)).max(1)) as usize
-        };
-        rows.min(self.max_grid_rows(area)).max(1)
+        DEFAULT_GRID_ROWS.min(self.max_grid_rows(area)).max(1)
     }
 
     fn max_grid_rows(&self, area: Rect) -> usize {
@@ -1573,14 +1640,10 @@ impl App {
             self.draw_help(frame, area);
         } else if self.move_folder_open {
             self.draw_move_folder(frame, area);
-        } else if self.online_menu_open {
-            self.draw_online_menu(frame, area);
         } else if self.online_url_picker.is_some() {
             self.draw_url_picker(frame, area);
         } else if self.url_list_open {
             self.draw_url_list(frame, area);
-        } else if self.download_popup.is_some() {
-            self.draw_download_popup(frame, area);
         }
     }
 
@@ -1593,8 +1656,10 @@ impl App {
                     "No videos in the library.\nPress s to scan {}",
                     self.config.videos_root.display()
                 )
-            } else {
+            } else if FolderFilter::parse(query).terms.is_empty() {
                 format!("No videos in folder \"{query}\".\nPress / to pick another folder.")
+            } else {
+                format!("No videos match filter \"{query}\".\nPress / to change the filter.")
             };
             let paragraph = Paragraph::new(message)
                 .wrap(Wrap { trim: true })
@@ -1604,6 +1669,7 @@ impl App {
         }
 
         let playing = self.playing_keys();
+        let playlist = self.playlist_keys();
         let font = self.picker.font_size();
         let start = self.top_row.saturating_mul(metrics.cols);
         let end = start
@@ -1632,7 +1698,9 @@ impl App {
             let is_current = index == self.current;
             let is_marked = self.marked.contains(&key);
             let is_playing = playing.contains(&key);
-            let (color, border_type, bold) = border_visual(is_current, is_marked, is_playing);
+            let is_playlist = playlist.contains(&key);
+            let (color, border_type, bold) =
+                border_visual(is_current, is_marked, is_playing, is_playlist);
             let mut border_style = Style::default().fg(color);
             if bold {
                 border_style = border_style.add_modifier(Modifier::BOLD);
@@ -1675,8 +1743,9 @@ impl App {
         }
     }
 
-    fn music_detail(&self, session: &MusicSession) -> String {
+    fn music_status_line(&self, session: &MusicSession) -> String {
         let state = session.ipc.state();
+        let state_icon = music_state_icon(session);
         let mut parts: Vec<String> = Vec::new();
         match (state.time_pos, state.duration) {
             (Some(pos), Some(dur)) => parts.push(format!(
@@ -1690,7 +1759,11 @@ impl App {
         if let Some(volume) = state.volume {
             parts.push(format!("◀)) {:.0}", volume));
         }
-        parts.join("  ")
+        if parts.is_empty() {
+            state_icon.to_string()
+        } else {
+            format!("{state_icon} {}", parts.join("   "))
+        }
     }
 
     fn draw_music_sidebar(&mut self, frame: &mut Frame, area: Rect) {
@@ -1700,16 +1773,6 @@ impl App {
             return;
         }
         let Some(session) = self.music.as_ref() else {
-            let block = Block::default()
-                .title(" Music ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Yellow));
-            let inner = block.inner(sidebar);
-            frame.render_widget(block, sidebar);
-            if inner.width == 0 || inner.height == 0 {
-                return;
-            }
             let lines = vec![
                 Line::from("No music playing."),
                 Line::from("Enter: play selected"),
@@ -1720,7 +1783,7 @@ impl App {
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
                     .style(Style::default().fg(Color::Gray)),
-                inner,
+                sidebar,
             );
             return;
         };
@@ -1744,8 +1807,6 @@ impl App {
                 (title, is_current)
             })
             .collect();
-        let state_icon = music_state_icon(session);
-        let detail = self.music_detail(session);
         let playlist_pos = session.ipc.state().playlist_pos;
         let current_index = if playlist_pos >= 0 && (playlist_pos as usize) < queue.len() {
             playlist_pos as usize
@@ -1755,142 +1816,132 @@ impl App {
                 .position(|(_, is_current)| *is_current)
                 .unwrap_or(0)
         };
+        let status_line = self.music_status_line(session);
 
-        let now_height = panel.now_height;
-        let queue_height = panel.queue_height;
-
-        let now_rect = Rect::new(sidebar.x, sidebar.y, sidebar.width, now_height);
-        let now_block = Block::default()
-            .title(" Now playing ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Double)
-            .border_style(Style::default().fg(Color::Yellow));
-        let now_inner = now_block.inner(now_rect);
-        frame.render_widget(now_block, now_rect);
-        if now_inner.width > 0 && now_inner.height > 0 {
-            let detail_height = now_inner.height.min(2);
-            let thumb_height = now_inner.height.saturating_sub(detail_height);
-            if thumb_height > 0 && panel.cover_cols > 0 && panel.cover_rows > 0 {
-                let cover_cols = panel.cover_cols.min(now_inner.width);
-                let cover_rows = panel.cover_rows.min(thumb_height);
-                let cover_area = Rect::new(
-                    now_inner.x + (now_inner.width.saturating_sub(cover_cols)) / 2,
-                    now_inner.y,
-                    cover_cols,
-                    cover_rows,
+        let cover_cols = panel.cover_cols.min(sidebar.width);
+        let cover_rows = panel.cover_rows.min(sidebar.height.saturating_sub(1));
+        let cover_x = sidebar.x + sidebar.width.saturating_sub(cover_cols) / 2;
+        let cover_y = sidebar.y.saturating_add(1);
+        if cover_cols > 0 && cover_rows > 0 {
+            let cover_area = Rect::new(cover_x, cover_y, cover_cols, cover_rows);
+            let cover = current_key
+                .as_deref()
+                .and_then(|key| self.thumbs.get_mut(key))
+                .and_then(|cached| cached.cover.as_mut());
+            if let Some(cover) = cover {
+                let image =
+                    StatefulImage::<StatefulProtocol>::default().resize(Resize::Scale(None));
+                frame.render_stateful_widget(image, cover_area, &mut cover.proto);
+            } else {
+                frame.render_widget(
+                    Paragraph::new("[no thumbnail]")
+                        .alignment(Alignment::Center)
+                        .style(Style::default().fg(Color::DarkGray)),
+                    cover_area,
                 );
-                let cover = current_key
-                    .as_deref()
-                    .and_then(|key| self.thumbs.get_mut(key))
-                    .and_then(|cached| cached.cover.as_mut());
-                if let Some(cover) = cover {
-                    let image =
-                        StatefulImage::<StatefulProtocol>::default().resize(Resize::Scale(None));
-                    frame.render_stateful_widget(image, cover_area, &mut cover.proto);
-                } else {
-                    frame.render_widget(
-                        Paragraph::new("[no thumbnail]")
-                            .alignment(Alignment::Center)
-                            .style(Style::default().fg(Color::DarkGray)),
-                        cover_area,
-                    );
-                }
             }
-            if detail_height > 0 {
-                let detail_area = Rect::new(
-                    now_inner.x,
-                    now_inner.y + now_inner.height - detail_height,
-                    now_inner.width,
-                    detail_height,
-                );
-                let title = shorten_for_display(&current_title, now_inner.width as usize);
-                let mut lines = vec![Line::from(Span::styled(
+        }
+
+        let status_title_y = if cover_rows > 0 {
+            cover_y + cover_rows
+        } else {
+            sidebar.y
+        };
+        let status_y = status_title_y.saturating_add(1);
+        let divider_y = status_y.saturating_add(2);
+        let queue_y = divider_y.saturating_add(1);
+
+        if status_title_y < sidebar.bottom() {
+            let title = single_line_title(&current_title, sidebar.width as usize);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
                     title,
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(PLAYING_COLOR)
                         .add_modifier(Modifier::BOLD),
-                ))];
-                if detail_height > 1 {
-                    let state_detail = if detail.is_empty() {
-                        state_icon.to_string()
-                    } else {
-                        format!("{state_icon} {detail}")
-                    };
-                    lines.push(Line::from(Span::styled(
-                        shorten_for_display(&state_detail, now_inner.width as usize),
-                        Style::default().fg(Color::Gray),
-                    )));
-                }
-                frame.render_widget(Paragraph::new(lines), detail_area);
-            }
+                )),
+                Rect::new(sidebar.x, status_title_y, sidebar.width, 1),
+            );
+        }
+        if status_y < sidebar.bottom() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    shorten_for_display(&status_line, sidebar.width as usize),
+                    Style::default().fg(Color::Gray),
+                )),
+                Rect::new(sidebar.x, status_y, sidebar.width, 1),
+            );
+        }
+        if cover_cols > 0 && divider_y < sidebar.bottom() {
+            let queue_position = if queue.is_empty() {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", current_index + 1, queue.len())
+            };
+            let label = if self.music_random {
+                format!("{queue_position}  ⇄")
+            } else {
+                queue_position
+            };
+            let divider = divider_line(cover_cols as usize, &label);
+            frame.render_widget(
+                Paragraph::new(divider),
+                Rect::new(cover_x, divider_y, cover_cols, 1),
+            );
         }
 
-        if queue_height >= 3 {
-            let queue_rect = Rect::new(
-                sidebar.x,
-                sidebar.y + now_height,
-                sidebar.width,
-                queue_height,
-            );
-            let queue_title = if queue.is_empty() {
-                " Queue ".to_string()
-            } else {
-                format!(" Queue {}/{} ", current_index + 1, queue.len())
-            };
-            let queue_block = Block::default()
-                .title(queue_title)
-                .borders(Borders::ALL)
-                .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Cyan));
-            let queue_inner = queue_block.inner(queue_rect);
-            frame.render_widget(queue_block, queue_rect);
-            if queue_inner.width == 0 || queue_inner.height == 0 {
-                return;
-            }
-            if queue.is_empty() {
-                frame.render_widget(
-                    Paragraph::new("(empty)").style(Style::default().fg(Color::DarkGray)),
-                    queue_inner,
-                );
-                return;
-            }
-            let height = queue_inner.height as usize;
-            let start = if queue.len() <= height {
-                0
-            } else {
-                current_index
-                    .saturating_sub(height / 2)
-                    .min(queue.len() - height)
-                    .min(current_index)
-            };
-            let lines: Vec<Line<'static>> = queue
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(height)
-                .map(|(index, (title, _))| {
-                    let is_current = index == current_index;
-                    let prefix = format!("{} {}. ", if is_current { ">" } else { " " }, index + 1);
-                    let width = queue_inner.width as usize;
-                    let prefix_len = prefix.chars().count();
-                    let label = if prefix_len >= width {
-                        shorten_for_display(&prefix, width)
-                    } else {
-                        let title = shorten_for_display(title, width - prefix_len);
-                        format!("{prefix}{title}")
-                    };
-                    let style = if is_current {
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::White)
-                    };
-                    Line::from(Span::styled(label, style))
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(lines), queue_inner);
+        if queue_y >= sidebar.bottom() {
+            return;
         }
+        let queue_area = Rect::new(
+            sidebar.x,
+            queue_y,
+            sidebar.width,
+            sidebar.bottom().saturating_sub(queue_y),
+        );
+        if queue.is_empty() {
+            frame.render_widget(
+                Paragraph::new("(empty)").style(Style::default().fg(Color::DarkGray)),
+                queue_area,
+            );
+            return;
+        }
+        let height = queue_area.height as usize;
+        let start = if queue.len() <= height {
+            0
+        } else {
+            current_index
+                .saturating_sub(height / 2)
+                .min(queue.len() - height)
+                .min(current_index)
+        };
+        let lines: Vec<Line<'static>> = queue
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .map(|(index, (title, _))| {
+                let is_current = index == current_index;
+                let prefix = format!("{}. ", index + 1);
+                let width = queue_area.width as usize;
+                let prefix_len = prefix.chars().count();
+                let label = if prefix_len >= width {
+                    shorten_for_display(&prefix, width)
+                } else {
+                    let title = single_line_title(title, width - prefix_len);
+                    format!("{prefix}{title}")
+                };
+                let style = if is_current {
+                    Style::default()
+                        .fg(PLAYING_COLOR)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(PLAYLIST_COLOR)
+                };
+                Line::from(Span::styled(label, style))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), queue_area);
     }
 
     fn draw_top(&self, frame: &mut Frame, area: Rect) {
@@ -1899,6 +1950,22 @@ impl App {
         }
         if self.search_open {
             self.draw_search(frame, area);
+            return;
+        }
+        if self.delete_menu_open {
+            self.draw_delete_menu(frame, area);
+            return;
+        }
+        if self.download_popup.is_some() {
+            self.draw_download_popup(frame, area);
+            return;
+        }
+        if self.filter_menu_open {
+            self.draw_filter_menu(frame, area);
+            return;
+        }
+        if self.online_menu_open {
+            self.draw_online_menu(frame, area);
             return;
         }
         let margin = SIDE_MARGIN.min(area.width / 2);
@@ -1942,49 +2009,68 @@ impl App {
                 self.items.len().div_ceil(page_size),
             )
         };
-        let mut base = format!(
-            "[{position}] ✓ [{}] | ≡ [{page}/{page_count}]",
-            self.marked.len()
-        );
+        let folder_label = {
+            let query = self.query.trim();
+            if query.is_empty() {
+                "all".to_string()
+            } else {
+                query.to_string()
+            }
+        };
+        let mut tokens: Vec<(String, Color)> =
+            vec![(folder_label, Color::Cyan), (position, Color::DarkGray)];
+        if page_count > 1 {
+            tokens.push((format!("p {page}/{page_count}"), Color::DarkGray));
+        }
+        if !self.marked.is_empty() {
+            tokens.push((format!("✓ {}", self.marked.len()), Color::Magenta));
+        }
         if !self.music_mode
             && self
                 .music
                 .as_ref()
                 .is_some_and(|session| session.ipc.is_playing())
         {
-            base.push_str(" [♪]");
+            tokens.push(("♪".to_string(), Color::Gray));
         }
         if self.has_running_task() {
-            base.push_str(" ⟳");
+            tokens.push(("⟳".to_string(), Color::Gray));
         }
-        let folder = if !self.query.trim().is_empty() {
-            self.query.trim().to_string()
-        } else {
-            self.config
-                .videos_root
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.config.videos_root.display().to_string())
-        };
-        let sep = " | ";
+        let sep = "   ";
+        let sep_len = sep.chars().count();
         let left_gap: u16 = if left_text.is_empty() { 0 } else { 2 };
         let min_left = if left_text.is_empty() {
             0
         } else {
             (text_width / 3).min(20).saturating_add(left_gap)
         };
-        let max_right = text_width
-            .saturating_sub(min_left)
-            .max(base.chars().count().min(text_width as usize) as u16);
-        let base_len = base.chars().count();
-        let max_right_chars = max_right as usize;
-        let right = if folder.is_empty() || max_right_chars <= base_len + sep.len() + 3 {
-            shorten_for_display(&base, max_right_chars)
-        } else {
-            let folder_budget = max_right_chars.saturating_sub(base_len + sep.len());
-            format!("{base}{sep}{}", shorten_for_display(&folder, folder_budget))
-        };
-        let right_width = right.chars().count().min(text_width as usize) as u16;
+        let max_right = text_width.saturating_sub(min_left) as usize;
+        loop {
+            let rest_width: usize = tokens[1..]
+                .iter()
+                .map(|(text, _)| text.chars().count())
+                .sum();
+            let separators = sep_len * tokens.len().saturating_sub(1);
+            if tokens.len() <= 1 || rest_width + separators < max_right {
+                break;
+            }
+            tokens.pop();
+        }
+        let separators = sep_len * tokens.len().saturating_sub(1);
+        let rest_width: usize = tokens[1..]
+            .iter()
+            .map(|(text, _)| text.chars().count())
+            .sum();
+        let folder_budget = max_right.saturating_sub(rest_width + separators);
+        if let Some((folder, _)) = tokens.first_mut() {
+            *folder = shorten_for_display(folder, folder_budget);
+        }
+        let right_width_usize = tokens
+            .iter()
+            .map(|(text, _)| text.chars().count())
+            .sum::<usize>()
+            + separators;
+        let right_width = right_width_usize.min(text_width as usize) as u16;
         let left_width = text_width
             .saturating_sub(right_width)
             .saturating_sub(left_gap);
@@ -2005,12 +2091,17 @@ impl App {
                 0
             };
             let right_area = Rect::new(text_x + left_width + gap, area.y, right_width, 1);
+            let mut spans = Vec::new();
+            for (index, (text, color)) in tokens.into_iter().enumerate() {
+                if index > 0 {
+                    spans.push(Span::styled(sep, Style::default().fg(Color::DarkGray)));
+                }
+                if !text.is_empty() {
+                    spans.push(Span::styled(text, Style::default().fg(color)));
+                }
+            }
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    right,
-                    Style::default().fg(Color::Gray),
-                )))
-                .alignment(Alignment::Right),
+                Paragraph::new(Line::from(spans)).alignment(Alignment::Right),
                 right_area,
             );
         }
@@ -2070,17 +2161,21 @@ impl App {
             Line::from("Play          Enter selected/marked, Shift+Enter separate mpv"),
             Line::from("Music mode    Tab toggle; Enter play selection, a add to playlist"),
             Line::from(
-                "Music keys    p pause, Shift+p close mpv, 0/9 volume, ,/. seek 5s, Shift+arrows queue",
+                "Music keys    p pause, Shift+p close mpv, 0/9 volume, ,/. seek 5s, Shift+arrows queue, r random",
             ),
-            Line::from("Folders       / fuzzy-find folders, Shift+m move/assign to folder"),
+            Line::from("Folders       / fuzzy find, !term exclude, !* direct only; Shift+m move"),
             Line::from("URL import    Shift+i clipboard history URLs or URL list"),
-            Line::from("Download      Shift+u selected/current online video"),
+            Line::from(
+                "Download      Shift+u selected/current (quality or audio-only) to Videos root",
+            ),
             Line::from("Browser       Alt+Enter open URL in Firefox"),
+            Line::from("Clipboard     y copy URL, Shift+y copy local path"),
             Line::from("Details       i video information"),
             Line::from("Rows          + / - more / fewer thumbnail rows"),
+            Line::from("Filters       Alt+f sort oldest/newest, only URL/local, missing local"),
             Line::from("Scan          s rescan videos folder"),
             Line::from("Overlay       Alt+t cycle title overlay"),
-            Line::from("Hide          d hide for this session"),
+            Line::from("Hide/delete   d hide for this session, Shift+d delete menu"),
             Line::from("Help          ? this help"),
             Line::from("Quit          q or Esc, Ctrl+C"),
             Line::from(""),
@@ -2106,16 +2201,27 @@ impl App {
         let gap_width = 3u16;
         let input_chars: Vec<char> = self.search_input.chars().collect();
         let max_input = text_width.saturating_sub(prompt_width + cursor_width + gap_width) as usize;
-        let input_start = input_chars.len().saturating_sub(max_input);
-        let shown_input: String = input_chars[input_start..].iter().collect();
-        let input_width = shown_input.chars().count() as u16;
-        let prompt_total = prompt_width + input_width + cursor_width;
+        let cursor = self.search_cursor.min(input_chars.len());
+        let input_start = if cursor < max_input {
+            0
+        } else {
+            cursor.saturating_sub(max_input)
+        };
+        let input_end = (input_start + max_input).min(input_chars.len());
+        let mut shown_chars = input_chars[input_start..input_end].to_vec();
+        let cursor_offset = cursor.saturating_sub(input_start).min(shown_chars.len());
+        shown_chars.insert(cursor_offset, '_');
+        let before_cursor: String = shown_chars[..cursor_offset].iter().collect();
+        let after_cursor: String = shown_chars[cursor_offset + 1..].iter().collect();
+        let input_width = shown_chars.len() as u16;
+        let prompt_total = prompt_width + input_width;
         let prompt_area = Rect::new(text_x, y, prompt_total.min(text_width), 1);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(prompt, Style::default().fg(Color::Yellow)),
-                Span::raw(shown_input),
+                Span::raw(before_cursor),
                 Span::styled("_", Style::default().fg(Color::Yellow)),
+                Span::raw(after_cursor),
             ])),
             prompt_area,
         );
@@ -2284,30 +2390,154 @@ impl App {
         Self::draw_popup(frame, area, "Move to folder", lines, 88);
     }
 
-    fn draw_online_menu(&self, frame: &mut Frame, area: Rect) {
-        let entries = [
-            "Clipboard history URLs (multi-select)",
-            "Paste URL list (multiline)",
-        ];
-        let mut lines: Vec<Line<'static>> = vec![Line::from("")];
-        for (index, entry) in entries.iter().enumerate() {
-            let selected = index == self.online_menu_index.min(entries.len() - 1);
-            let text = format!("{} {entry}", if selected { ">" } else { " " });
-            let style = if selected {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            lines.push(Line::from(Span::styled(text, style)));
+    fn draw_choice_bar(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        prompt: &str,
+        color: Color,
+        options: &[String],
+        selected: usize,
+    ) {
+        let margin = SIDE_MARGIN.min(area.width / 2);
+        let text_width = area.width.saturating_sub(margin * 2);
+        if text_width == 0 {
+            return;
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Enter: choose  Up/Down: select  Esc: cancel",
-            Style::default().fg(Color::DarkGray),
-        )));
-        Self::draw_popup(frame, area, "Import online URL", lines, 72);
+        let text_x = area.x + margin;
+        let y = area.y;
+        let prompt_width = (prompt.chars().count() as u16).min(text_width);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                prompt.to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )),
+            Rect::new(text_x, y, prompt_width, 1),
+        );
+        let options_x = text_x + prompt_width + 1;
+        if prompt_width >= text_width || options_x >= text_x + text_width {
+            return;
+        }
+        let options_width = (text_x + text_width - options_x) as usize;
+        if options.is_empty() {
+            return;
+        }
+        let selected = selected.min(options.len() - 1);
+        let selected_style = Style::default()
+            .fg(Color::Black)
+            .bg(color)
+            .add_modifier(Modifier::BOLD);
+        let normal_style = Style::default().fg(color);
+        let bracket_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        let sep_style = Style::default().fg(Color::DarkGray);
+        let mut cells: Vec<(char, Style)> = Vec::new();
+        let mut selected_start = 0usize;
+        let mut selected_end = 0usize;
+        for (index, label) in options.iter().enumerate() {
+            if index > 0 {
+                cells.push((' ', sep_style));
+                cells.push((' ', sep_style));
+            }
+            let is_selected = index == selected;
+            if is_selected {
+                selected_start = cells.len();
+                cells.push(('[', bracket_style));
+                for ch in label.chars() {
+                    cells.push((ch, selected_style));
+                }
+                cells.push((']', bracket_style));
+                selected_end = cells.len();
+            } else {
+                for ch in label.chars() {
+                    cells.push((ch, normal_style));
+                }
+            }
+        }
+        if cells.len() <= options_width {
+            let mut spans = Vec::new();
+            push_styled_cells(&mut spans, &cells);
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect::new(options_x, y, options_width as u16, 1),
+            );
+            return;
+        }
+        let capacity = options_width.saturating_sub(2);
+        if capacity == 0 {
+            return;
+        }
+        let selected_width = selected_end.saturating_sub(selected_start);
+        let (start, end) = if selected_width <= capacity {
+            let mut start = selected_start.saturating_sub((capacity - selected_width) / 2);
+            if start + capacity < selected_end {
+                start = selected_end - capacity;
+            }
+            let max_start = cells.len().saturating_sub(capacity);
+            start = start.min(max_start).min(selected_start);
+            (start, (start + capacity).min(cells.len()))
+        } else {
+            (selected_start, (selected_start + capacity).min(cells.len()))
+        };
+        let marker_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        let mut spans = Vec::new();
+        if start > 0 {
+            spans.push(Span::styled("<", marker_style));
+        } else {
+            spans.push(Span::raw(" "));
+        }
+        push_styled_cells(&mut spans, &cells[start..end]);
+        if end < cells.len() {
+            spans.push(Span::styled(">", marker_style));
+        } else {
+            spans.push(Span::raw(" "));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(options_x, y, options_width as u16, 1),
+        );
+    }
+
+    fn draw_delete_menu(&self, frame: &mut Frame, area: Rect) {
+        let options: Vec<String> = DELETE_MENU_ENTRIES
+            .iter()
+            .map(|entry| (*entry).to_string())
+            .collect();
+        let prompt = format!("Delete {}>", self.delete_menu_targets.len());
+        self.draw_choice_bar(
+            frame,
+            area,
+            &prompt,
+            Color::Red,
+            &options,
+            self.delete_menu_index,
+        );
+    }
+
+    fn draw_online_menu(&self, frame: &mut Frame, area: Rect) {
+        let options = [
+            "Clipboard history URLs (multi-select)".to_string(),
+            "Paste URL list (multiline)".to_string(),
+        ];
+        self.draw_choice_bar(
+            frame,
+            area,
+            "Import>",
+            Color::Yellow,
+            &options,
+            self.online_menu_index.min(options.len().saturating_sub(1)),
+        );
+    }
+
+    fn draw_filter_menu(&self, frame: &mut Frame, area: Rect) {
+        let options = self.filter_menu_entries();
+        self.draw_choice_bar(
+            frame,
+            area,
+            "Filter>",
+            Color::Magenta,
+            &options,
+            self.filter_menu_index.min(options.len().saturating_sub(1)),
+        );
     }
 
     fn draw_url_picker(&self, frame: &mut Frame, area: Rect) {
@@ -2415,43 +2645,23 @@ impl App {
         let Some(popup) = self.download_popup.as_ref() else {
             return;
         };
-        let qualities: Vec<String> = online::DOWNLOAD_QUALITY_PRESETS
+        let options: Vec<String> = online::DOWNLOAD_QUALITY_PRESETS
             .iter()
-            .enumerate()
-            .map(|(index, height)| {
-                let label = online::quality_label(*height);
-                if index == popup.quality_index {
-                    format!("[{label}]")
-                } else {
-                    label
-                }
-            })
+            .map(|height| online::quality_label(*height))
             .collect();
-        let lines: Vec<Line<'static>> = vec![
-            Line::from(format!("Selected: {} online video(s)", popup.targets.len())),
-            Line::from(""),
-            Line::from(format!("Max quality: {}", qualities.join(" | "))),
-            Line::from(Span::styled(
-                "Use Left/Right or Up/Down to change quality",
-                Style::default().fg(Color::Gray),
-            )),
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("Destination: "),
-                Span::raw(popup.destination.clone()),
-                Span::styled("_", Style::default().fg(Color::Yellow)),
-            ]),
-            Line::from(Span::styled(
-                "Blank destination uses each video's assigned folder (or Videos root).",
-                Style::default().fg(Color::Gray),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Enter: download  Esc: cancel  Backspace: edit destination  Ctrl+U: clear destination",
-                Style::default().fg(Color::DarkGray),
-            )),
-        ];
-        Self::draw_popup(frame, area, "Download online videos", lines, 108);
+        let prompt = format!(
+            "Download {} -> {}>",
+            popup.targets.len(),
+            self.config.videos_root.display()
+        );
+        self.draw_choice_bar(
+            frame,
+            area,
+            &prompt,
+            Color::Cyan,
+            &options,
+            popup.quality_index,
+        );
     }
 
     fn info_lines(&self) -> Vec<Line<'static>> {
@@ -2562,17 +2772,47 @@ impl App {
                 KeyCode::Down if !alt && !ctrl => self.move_folder_finder(1),
                 KeyCode::Char('p') if ctrl && !alt => self.move_folder_finder(-1),
                 KeyCode::Char('n') if ctrl && !alt => self.move_folder_finder(1),
+                KeyCode::Left if !alt && !ctrl => {
+                    let length = self.search_input.chars().count();
+                    self.search_cursor = self.search_cursor.min(length).saturating_sub(1);
+                }
+                KeyCode::Right if !alt && !ctrl => {
+                    let length = self.search_input.chars().count();
+                    self.search_cursor = (self.search_cursor.min(length) + 1).min(length);
+                }
+                KeyCode::Home if !alt && !ctrl => self.search_cursor = 0,
+                KeyCode::End if !alt && !ctrl => {
+                    self.search_cursor = self.search_input.chars().count();
+                }
                 KeyCode::Backspace => {
-                    self.search_input.pop();
-                    self.folder_index = 0;
+                    let length = self.search_input.chars().count();
+                    let cursor = self.search_cursor.min(length);
+                    if cursor > 0 {
+                        let before = FolderFilter::parse(&self.search_input).folder;
+                        let start = byte_index_for_char(&self.search_input, cursor - 1);
+                        let end = byte_index_for_char(&self.search_input, cursor);
+                        self.search_input.replace_range(start..end, "");
+                        self.search_cursor = cursor - 1;
+                        if FolderFilter::parse(&self.search_input).folder != before {
+                            self.folder_index = 0;
+                        }
+                    }
                 }
                 KeyCode::Char('u') if ctrl && !alt => {
                     self.search_input.clear();
+                    self.search_cursor = 0;
                     self.folder_index = 0;
                 }
                 KeyCode::Char(c) if !ctrl && !alt => {
-                    self.search_input.push(c);
-                    self.folder_index = 0;
+                    let before = FolderFilter::parse(&self.search_input).folder;
+                    let length = self.search_input.chars().count();
+                    let cursor = self.search_cursor.min(length);
+                    let at = byte_index_for_char(&self.search_input, cursor);
+                    self.search_input.insert(at, c);
+                    self.search_cursor = cursor + 1;
+                    if FolderFilter::parse(&self.search_input).folder != before {
+                        self.folder_index = 0;
+                    }
                 }
                 _ => {}
             }
@@ -2602,6 +2842,37 @@ impl App {
             }
             return;
         }
+        if self.delete_menu_open {
+            let count = DELETE_MENU_ENTRIES.len();
+            match key.code {
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('h')
+                    if !alt && !ctrl =>
+                {
+                    self.delete_menu_index = (self.delete_menu_index + count - 1) % count;
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('l')
+                    if !alt && !ctrl =>
+                {
+                    self.delete_menu_index = (self.delete_menu_index + 1) % count;
+                }
+                KeyCode::Tab if !alt && !ctrl => {
+                    self.delete_menu_index =
+                        (self.delete_menu_index + if shift { count - 1 } else { 1 }) % count;
+                }
+                KeyCode::BackTab if !alt && !ctrl => {
+                    self.delete_menu_index = (self.delete_menu_index + count - 1) % count;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if !alt && !ctrl => {
+                    let option = self.delete_menu_index.min(count - 1);
+                    self.choose_delete_menu(option);
+                }
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.cancel_delete_menu();
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.show_help {
             if matches!(
                 key.code,
@@ -2623,22 +2894,68 @@ impl App {
             return;
         }
 
-        if self.online_menu_open {
+        if self.filter_menu_open {
+            let count = FILTER_MENU_ENTRIES;
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') if !alt && !ctrl => {
-                    self.online_menu_index = self.online_menu_index.saturating_sub(1);
+                KeyCode::Char(c) if alt && !ctrl && c.eq_ignore_ascii_case(&'f') => {
+                    self.cancel_filter_menu();
                 }
-                KeyCode::Down | KeyCode::Char('j') if !alt && !ctrl => {
-                    self.online_menu_index = (self.online_menu_index + 1).min(1);
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('h')
+                    if !alt && !ctrl =>
+                {
+                    self.filter_menu_index = (self.filter_menu_index + count - 1) % count;
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('l')
+                    if !alt && !ctrl =>
+                {
+                    self.filter_menu_index = (self.filter_menu_index + 1) % count;
+                }
+                KeyCode::Tab if !alt && !ctrl => {
+                    self.filter_menu_index =
+                        (self.filter_menu_index + if shift { count - 1 } else { 1 }) % count;
+                }
+                KeyCode::BackTab if !alt && !ctrl => {
+                    self.filter_menu_index = (self.filter_menu_index + count - 1) % count;
                 }
                 KeyCode::Enter | KeyCode::Char(' ') if !alt && !ctrl => {
-                    let option = self.online_menu_index.min(1);
+                    let option = self.filter_menu_index.min(count - 1);
+                    self.toggle_filter_option(option);
+                }
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.cancel_filter_menu();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.online_menu_open {
+            let count = 2usize;
+            match key.code {
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('h')
+                    if !alt && !ctrl =>
+                {
+                    self.online_menu_index = (self.online_menu_index + count - 1) % count;
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('l')
+                    if !alt && !ctrl =>
+                {
+                    self.online_menu_index = (self.online_menu_index + 1) % count;
+                }
+                KeyCode::Tab if !alt && !ctrl => {
+                    self.online_menu_index =
+                        (self.online_menu_index + if shift { count - 1 } else { 1 }) % count;
+                }
+                KeyCode::BackTab if !alt && !ctrl => {
+                    self.online_menu_index = (self.online_menu_index + count - 1) % count;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if !alt && !ctrl => {
+                    let option = self.online_menu_index.min(count - 1);
                     self.choose_online_menu(option);
                 }
-                KeyCode::Esc | KeyCode::Char('q') => {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
                     self.online_menu_open = false;
+                    self.online_menu_index = 0;
                     self.status = "URL import cancelled".to_string();
-                    self.needs_clear = true;
                 }
                 _ => {}
             }
@@ -2765,21 +3082,25 @@ impl App {
                 match key.code {
                     KeyCode::Esc => cancel = true,
                     KeyCode::Enter if !alt && !ctrl => submit = true,
-                    KeyCode::Left | KeyCode::Up if !alt && !ctrl => {
+                    KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('h')
+                        if !alt && !ctrl =>
+                    {
                         popup.quality_index =
                             (popup.quality_index + quality_count - 1) % quality_count;
                     }
-                    KeyCode::Right | KeyCode::Down | KeyCode::Tab if !alt && !ctrl => {
+                    KeyCode::Right | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('l')
+                        if !alt && !ctrl =>
+                    {
                         popup.quality_index = (popup.quality_index + 1) % quality_count;
                     }
-                    KeyCode::Backspace => {
-                        popup.destination.pop();
+                    KeyCode::Tab if !alt && !ctrl => {
+                        popup.quality_index = (popup.quality_index
+                            + if shift { quality_count - 1 } else { 1 })
+                            % quality_count;
                     }
-                    KeyCode::Char('u') | KeyCode::Char('U') if ctrl && !alt => {
-                        popup.destination.clear();
-                    }
-                    KeyCode::Char(c) if !ctrl && !alt => {
-                        popup.destination.push(c);
+                    KeyCode::BackTab if !alt && !ctrl => {
+                        popup.quality_index =
+                            (popup.quality_index + quality_count - 1) % quality_count;
                     }
                     _ => {}
                 }
@@ -2787,10 +3108,8 @@ impl App {
             if cancel {
                 self.download_popup = None;
                 self.status = "Download cancelled".to_string();
-                self.needs_clear = true;
             } else if submit {
                 if let Some(popup) = self.download_popup.take() {
-                    self.needs_clear = true;
                     self.start_downloads(popup);
                 }
             }
@@ -2821,6 +3140,10 @@ impl App {
                 }
                 KeyCode::Char('p') if !alt && !ctrl => {
                     self.music_toggle_pause();
+                    return;
+                }
+                KeyCode::Char('r') if !alt && !ctrl => {
+                    self.music_toggle_random();
                     return;
                 }
                 KeyCode::Char('0') if !alt && !ctrl => {
@@ -2877,9 +3200,27 @@ impl App {
                 self.move_page(area, 1);
             }
             KeyCode::Char(c) if alt && !ctrl => {
-                if c.eq_ignore_ascii_case(&'t') {
+                if c.eq_ignore_ascii_case(&'f') {
+                    self.open_filter_menu();
+                } else if c.eq_ignore_ascii_case(&'t') {
                     self.cycle_overlay();
                 }
+            }
+            KeyCode::Char(c)
+                if !alt
+                    && !ctrl
+                    && c.eq_ignore_ascii_case(&'y')
+                    && (shift || c.is_ascii_uppercase()) =>
+            {
+                self.copy_current_path();
+            }
+            KeyCode::Char(c)
+                if !alt
+                    && !ctrl
+                    && c.eq_ignore_ascii_case(&'d')
+                    && (shift || c.is_ascii_uppercase()) =>
+            {
+                self.open_delete_menu();
             }
             KeyCode::Char('i') | KeyCode::Char('I') if shift && !alt && !ctrl => {
                 self.open_online_menu();
@@ -2912,6 +3253,7 @@ impl App {
                 'i' => self.open_info(),
                 '?' => self.open_help(),
                 '/' => self.open_search(),
+                'y' => self.copy_current_url(),
                 'd' => self.hide_current(),
                 'q' => self.should_quit = true,
                 _ => {}
@@ -3104,7 +3446,8 @@ impl App {
     }
 
     fn folder_finder_entries(&self) -> Vec<FolderFinderEntry> {
-        let needle = self.search_input.trim().to_lowercase();
+        let parsed = FolderFilter::parse(&self.search_input);
+        let needle = parsed.folder.trim().to_lowercase();
         if needle.is_empty() {
             let mut entries = Vec::with_capacity(self.folders.len() + 1);
             entries.push(FolderFinderEntry {
@@ -3160,14 +3503,25 @@ impl App {
     }
 
     fn open_search(&mut self) {
-        self.search_input.clear();
-        self.folder_index = if self.query.trim().is_empty() {
+        self.search_input = self.query.trim().to_string();
+        let parsed = FolderFilter::parse(&self.search_input);
+        self.search_cursor = if parsed.folder.is_empty() {
             0
         } else {
-            self.folders
+            self.search_input
+                .split('!')
+                .next()
+                .unwrap_or("")
+                .trim_end()
+                .chars()
+                .count()
+        };
+        self.folder_index = if parsed.folder.is_empty() {
+            0
+        } else {
+            self.folder_finder_entries()
                 .iter()
-                .position(|folder| folder.eq_ignore_ascii_case(self.query.trim()))
-                .map(|index| index + 1)
+                .position(|entry| entry.folder.eq_ignore_ascii_case(&parsed.folder))
                 .unwrap_or(0)
         };
         self.search_open = true;
@@ -3187,6 +3541,7 @@ impl App {
     fn cancel_folder_finder(&mut self) {
         self.search_open = false;
         self.search_input.clear();
+        self.search_cursor = 0;
         self.folder_index = 0;
     }
 
@@ -3199,30 +3554,217 @@ impl App {
         let selected = entries[self.folder_index.min(entries.len() - 1)]
             .folder
             .clone();
-        let folder_changed = !selected.trim().eq_ignore_ascii_case(self.query.trim());
+        let typed = FolderFilter::parse(&self.search_input);
+        let filter = FolderFilter {
+            folder: selected,
+            terms: typed.terms,
+        };
+        let new_query = filter.to_filter_string();
+        let filter_changed = new_query.to_lowercase() != self.query.trim().to_lowercase();
         self.search_open = false;
         self.search_input.clear();
+        self.search_cursor = 0;
         self.folder_index = 0;
-        if !folder_changed {
+        if !filter_changed {
             return;
         }
-        self.query = selected;
+        self.query = new_query;
         self.current = 0;
         self.top_row = 0;
         self.needs_clear = true;
         match self.refresh() {
             Ok(()) => {
-                let folder = self.query.trim();
-                self.status = if folder.is_empty() {
+                let active = FolderFilter::parse(&self.query);
+                self.status = if active.is_empty() {
                     format!("Showing all {} video(s)", self.items.len())
+                } else if active.terms.is_empty() {
+                    format!(
+                        "Folder \"{}\": {} video(s)",
+                        active.folder,
+                        self.items.len()
+                    )
                 } else {
-                    format!("Folder \"{folder}\": {} video(s)", self.items.len())
+                    format!(
+                        "Filter \"{}\": {} video(s)",
+                        active.to_filter_string(),
+                        self.items.len()
+                    )
                 };
             }
             Err(error) => {
                 self.status = format!("Refresh failed: {error:#}");
             }
         }
+    }
+
+    fn copy_current_url(&mut self) {
+        let Some(video) = self.items.get(self.current) else {
+            self.status = "No video selected".to_string();
+            return;
+        };
+        let Some(url) = video
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            self.status = format!("No URL for {}", video.display_title());
+            return;
+        };
+        match online::write_clipboard(url) {
+            Ok(()) => self.status = format!("Copied URL: {url}"),
+            Err(error) => {
+                self.status = format!("Clipboard failed: {}", first_line(&format!("{error:#}")));
+            }
+        }
+    }
+
+    fn copy_current_path(&mut self) {
+        let Some(video) = self.items.get(self.current) else {
+            self.status = "No video selected".to_string();
+            return;
+        };
+        let Some(path) = video.existing_local_path() else {
+            self.status = format!("No local path for {}", video.display_title());
+            return;
+        };
+        let path = normalize_local_path(path);
+        match online::write_clipboard(&path) {
+            Ok(()) => self.status = format!("Copied path: {path}"),
+            Err(error) => {
+                self.status = format!("Clipboard failed: {}", first_line(&format!("{error:#}")));
+            }
+        }
+    }
+
+    fn open_delete_menu(&mut self) {
+        let keys: Vec<String> = if self.marked.is_empty() {
+            self.items
+                .get(self.current)
+                .map(|video| vec![video.key.clone()])
+                .unwrap_or_default()
+        } else {
+            self.items
+                .iter()
+                .filter(|video| self.marked.contains(&video.key))
+                .map(|video| video.key.clone())
+                .collect()
+        };
+        if keys.is_empty() {
+            self.status = "No video selected to delete".to_string();
+            return;
+        }
+        self.delete_menu_targets = keys;
+        self.delete_menu_open = true;
+        self.delete_menu_index = 0;
+    }
+
+    fn cancel_delete_menu(&mut self) {
+        self.delete_menu_open = false;
+        self.delete_menu_index = 0;
+        self.delete_menu_targets.clear();
+        self.status = "Delete cancelled".to_string();
+    }
+
+    fn choose_delete_menu(&mut self, option: usize) {
+        let keys = std::mem::take(&mut self.delete_menu_targets);
+        self.delete_menu_open = false;
+        self.delete_menu_index = 0;
+        self.needs_clear = true;
+        if option >= 3 {
+            self.status = "Delete cancelled".to_string();
+            return;
+        }
+        let delete_metadata = option != 2;
+        let delete_content = option != 1;
+        let mut metadata_deleted = 0usize;
+        let mut content_videos = 0usize;
+        let mut files_removed = 0usize;
+        let mut succeeded_keys = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        for key in keys {
+            let video = match self.lib.get_video(&key) {
+                Ok(Some(video)) => video,
+                Ok(None) => {
+                    failures.push(format!("{key}: record not found"));
+                    continue;
+                }
+                Err(error) => {
+                    failures.push(format!("{key}: {error:#}"));
+                    continue;
+                }
+            };
+            let mut content_failed = false;
+            if delete_content {
+                for location in &video.locations {
+                    match std::fs::remove_file(&location.path) {
+                        Ok(()) => files_removed += 1,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            content_failed = true;
+                            failures.push(format!("{}: {}", location.path, error));
+                            continue;
+                        }
+                    }
+                    if let Err(error) = self.lib.remove_location(&key, &location.path) {
+                        content_failed = true;
+                        failures.push(format!("{}: {error:#}", location.path));
+                    }
+                }
+                if !content_failed {
+                    content_videos += 1;
+                }
+            }
+            if delete_metadata {
+                if delete_content && content_failed {
+                    continue;
+                }
+                if let Some(thumb) = video.thumb_path.as_deref() {
+                    let path = self.config.thumb_file(thumb);
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {}
+                    }
+                }
+                match self.lib.delete_video(&key) {
+                    Ok(true) => {
+                        metadata_deleted += 1;
+                        self.hidden.remove(&key);
+                        self.thumbs.remove(&key);
+                        self.failed_thumbs.remove(&key);
+                        succeeded_keys.push(key);
+                    }
+                    Ok(false) => failures.push(format!("{key}: record not found")),
+                    Err(error) => failures.push(format!("{key}: {error:#}")),
+                }
+            } else if !content_failed {
+                succeeded_keys.push(key);
+            }
+        }
+        for key in &succeeded_keys {
+            self.marked.remove(key);
+        }
+        if let Err(error) = self.refresh() {
+            self.status = format!("Refresh failed: {error:#}");
+            return;
+        }
+        let mut status = match option {
+            0 => format!(
+                "Deleted {metadata_deleted} video(s), removed {files_removed} local file(s)"
+            ),
+            1 => format!("Removed metadata for {metadata_deleted} video(s)"),
+            2 => format!("Removed {files_removed} local file(s) from {content_videos} video(s)"),
+            _ => "Delete cancelled".to_string(),
+        };
+        if let Some(first) = failures.first() {
+            status.push_str(&format!(
+                ", {} failed ({})",
+                failures.len(),
+                first_line(first)
+            ));
+        }
+        self.status = status;
     }
 
     fn hide_current(&mut self) {
@@ -3355,9 +3897,12 @@ impl App {
             if let Some(error) = last_error {
                 self.status = format!("Failed to start mpv: {error}");
             }
-        } else if missing > 0 {
-            self.status
-                .push_str(&format!(" ({missing} skipped: no local file or URL)"));
+        } else {
+            self.marked.clear();
+            if missing > 0 {
+                self.status
+                    .push_str(&format!(" ({missing} skipped: no local file or URL)"));
+            }
         }
     }
 
@@ -3479,17 +4024,152 @@ impl App {
         self.needs_clear = true;
     }
 
+    fn save_active_mode_state(&mut self) {
+        let snapshot = ModeStateSnapshot {
+            query: self.query.clone(),
+            marked: self.marked.clone(),
+            current_key: self.items.get(self.current).map(|video| video.key.clone()),
+            top_row: self.top_row,
+            filters: self.filters,
+        };
+        if self.music_mode {
+            self.saved_music_state = Some(snapshot);
+        } else {
+            self.saved_video_state = Some(snapshot);
+        }
+    }
+
+    fn restore_active_mode_state(&mut self) {
+        let snapshot = if self.music_mode {
+            self.saved_music_state.take()
+        } else {
+            self.saved_video_state.take()
+        };
+        let (query, marked, current_key, top_row, filters) = match snapshot {
+            Some(state) => (
+                state.query,
+                state.marked,
+                state.current_key,
+                state.top_row,
+                state.filters,
+            ),
+            None => (
+                if self.music_mode {
+                    MUSIC_DEFAULT_FOLDER.to_string()
+                } else {
+                    VIDEO_DEFAULT_FILTER.to_string()
+                },
+                HashSet::new(),
+                None,
+                0,
+                VideoFilters::default(),
+            ),
+        };
+        self.query = query;
+        self.marked = marked;
+        self.top_row = top_row;
+        self.filters = filters;
+        self.current = 0;
+        if let Err(error) = self.refresh() {
+            self.status = format!("Refresh failed: {error:#}");
+            return;
+        }
+        if let Some(key) = current_key {
+            if let Some(position) = self.items.iter().position(|video| video.key == key) {
+                self.current = position;
+            }
+        }
+    }
+
+    fn remove_marked_keys_for_mode(&mut self, music_mode: bool, keys: &[String]) {
+        if self.music_mode == music_mode {
+            for key in keys {
+                self.marked.remove(key);
+            }
+            return;
+        }
+        let snapshot = if music_mode {
+            self.saved_music_state.as_mut()
+        } else {
+            self.saved_video_state.as_mut()
+        };
+        if let Some(state) = snapshot {
+            for key in keys {
+                state.marked.remove(key);
+            }
+        }
+    }
+
     fn toggle_music_mode(&mut self) {
+        self.save_active_mode_state();
         self.music_mode = !self.music_mode;
+        self.restore_active_mode_state();
         if self.music_mode {
             let _ = self.attach_existing_music();
         }
         self.needs_clear = true;
-        self.status = if self.music_mode {
-            "Music mode: Tab normal, Enter play, a add".to_string()
+        self.status.clear();
+    }
+
+    fn filter_menu_entries(&self) -> Vec<String> {
+        let sort = if self.filters.oldest_first {
+            "Sort: Oldest → Newest"
         } else {
-            "Music mode off".to_string()
+            "Sort: Newest → Oldest"
         };
+        let mark = |enabled: bool| if enabled { " ✓" } else { "" };
+        vec![
+            sort.to_string(),
+            format!("Only URL{}", mark(self.filters.only_url)),
+            format!("Only local{}", mark(self.filters.only_local)),
+            format!("Missing local{}", mark(self.filters.missing_local)),
+        ]
+    }
+
+    fn filter_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.filters.oldest_first {
+            parts.push("oldest first");
+        }
+        if self.filters.only_url {
+            parts.push("only URL");
+        }
+        if self.filters.only_local {
+            parts.push("only local");
+        }
+        if self.filters.missing_local {
+            parts.push("missing local");
+        }
+        if parts.is_empty() {
+            "Filters: default (newest first)".to_string()
+        } else {
+            format!("Filters: {}", parts.join(", "))
+        }
+    }
+
+    fn open_filter_menu(&mut self) {
+        self.filter_menu_open = true;
+        self.filter_menu_index = 0;
+    }
+
+    fn cancel_filter_menu(&mut self) {
+        self.filter_menu_open = false;
+        self.filter_menu_index = 0;
+    }
+
+    fn toggle_filter_option(&mut self, option: usize) {
+        match option {
+            0 => self.filters.oldest_first = !self.filters.oldest_first,
+            1 => self.filters.only_url = !self.filters.only_url,
+            2 => self.filters.only_local = !self.filters.only_local,
+            3 => self.filters.missing_local = !self.filters.missing_local,
+            _ => return,
+        }
+        self.needs_clear = true;
+        match self.refresh() {
+            Ok(()) => self.status = self.filter_summary(),
+            Err(error) => self.status = format!("Refresh failed: {error:#}"),
+        }
     }
 
     fn selected_music_entries(&self) -> (Vec<(String, String, String)>, usize) {
@@ -3565,6 +4245,13 @@ impl App {
                     session.titles_by_path = titles_by_path;
                     session.queue = paths;
                 }
+                if self.music_random {
+                    if let Err(error) = self.shuffle_current_music(true) {
+                        self.music_failed("random", error);
+                        return;
+                    }
+                }
+                self.marked.clear();
                 self.status = if missing > 0 {
                     format!("Music: {missing} skipped (no local file or URL)")
                 } else {
@@ -3622,6 +4309,13 @@ impl App {
                     session.titles_by_path.extend(titles_by_path);
                     session.queue.extend(paths);
                 }
+                if self.music_random {
+                    if let Err(error) = self.shuffle_current_music(true) {
+                        self.music_failed("random", error);
+                        return;
+                    }
+                }
+                self.marked.clear();
                 self.status = if missing > 0 {
                     format!("Music: added {added} ({missing} skipped)")
                 } else {
@@ -3648,6 +4342,31 @@ impl App {
             .map(|session| session.ipc.toggle_pause());
         if let Some(Err(error)) = result {
             self.music_failed("pause", error);
+        }
+    }
+
+    fn shuffle_current_music(&mut self, shuffle: bool) -> Result<()> {
+        let Some(session) = self.music.as_mut() else {
+            return Ok(());
+        };
+        session.ipc.set_playlist_shuffled(shuffle)?;
+        let playlist = session.ipc.fetch_playlist()?;
+        if !playlist.is_empty() {
+            session.queue = playlist;
+        }
+        Ok(())
+    }
+
+    fn music_toggle_random(&mut self) {
+        let enable = !self.music_random;
+        if self.music.is_none() {
+            self.music_random = enable;
+            self.status = format!("Music: random {}", if enable { "on" } else { "off" });
+            return;
+        }
+        match self.shuffle_current_music(enable) {
+            Ok(()) => self.music_random = enable,
+            Err(error) => self.music_failed("random", error),
         }
     }
 
@@ -3821,27 +4540,43 @@ impl App {
     }
 
     fn playing_keys(&self) -> HashSet<String> {
-        let mut keys: HashSet<String> = self
-            .players
-            .iter()
-            .flat_map(|player| player.keys.iter().cloned())
-            .collect();
-        if let Some(session) = &self.music {
-            if session.ipc.is_playing() {
-                if let Some(path) = session.ipc.state().path.as_deref() {
-                    if let Some(key) = session.keys_by_path.get(path) {
+        if self.music_mode {
+            let mut keys = HashSet::new();
+            if let Some(session) = &self.music {
+                if session.ipc.is_playing() {
+                    if let Some(key) = session.display_key() {
                         keys.insert(key.clone());
-                    } else {
-                        let normalized = normalize_local_path(path);
-                        if let Some(key) = session.keys_by_path.get(&normalized) {
-                            keys.insert(key.clone());
-                        }
                     }
                 }
             }
+            return keys;
         }
-        keys
+        self.players
+            .iter()
+            .flat_map(|player| player.keys.iter().cloned())
+            .collect()
     }
+
+    fn playlist_keys(&self) -> HashSet<String> {
+        if !self.music_mode {
+            return HashSet::new();
+        }
+        let Some(session) = &self.music else {
+            return HashSet::new();
+        };
+        session
+            .queue
+            .iter()
+            .filter_map(|path| session.key_for_path(path).cloned())
+            .collect()
+    }
+}
+
+fn byte_index_for_char(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
 }
 
 fn normalize_local_path(path: &str) -> String {
@@ -3879,17 +4614,6 @@ fn download_destination(config: &Config, folder: Option<&str>) -> PathBuf {
         Some(folder) => config.videos_root.join(folder.replace('\\', "/")),
         None => config.videos_root.clone(),
     }
-}
-
-fn folder_for_download_destination(config: &Config, destination: &Path) -> Option<String> {
-    let root =
-        std::fs::canonicalize(&config.videos_root).unwrap_or_else(|_| config.videos_root.clone());
-    let destination =
-        std::fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
-    let relative = destination.strip_prefix(&root).ok()?;
-    let text = relative.to_string_lossy().replace('\\', "/");
-    let trimmed = text.trim_matches('/');
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn unique_file_destination(directory: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
@@ -3972,17 +4696,68 @@ fn add_folder_ancestors(folder: &str, folders: &mut HashSet<String>) {
     }
 }
 
-fn video_in_folder(video: &Video, folder_filter: &str, videos_root: &Path) -> bool {
-    let filter = folder_filter.trim().trim_matches('/').to_lowercase();
-    if filter.is_empty() {
+fn video_has_url(video: &Video) -> bool {
+    video
+        .url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|url| !url.is_empty())
+}
+
+fn video_matches_filters(video: &Video, filters: VideoFilters) -> bool {
+    let local = video.existing_local_path().is_some();
+    let url = video_has_url(video);
+    if filters.only_url && !url {
+        return false;
+    }
+    if filters.only_local && !local {
+        return false;
+    }
+    if filters.missing_local && (local || !url) {
+        return false;
+    }
+    true
+}
+
+fn video_matches_filter(video: &Video, filter: &FolderFilter, videos_root: &Path) -> bool {
+    let base = filter.folder.trim().trim_matches('/').to_lowercase();
+    let direct_only = filter.terms.iter().any(|term| term == "*");
+    let terms: Vec<String> = filter
+        .terms
+        .iter()
+        .filter(|term| term.as_str() != "*")
+        .map(|term| term.to_lowercase())
+        .collect();
+    if base.is_empty() && !direct_only && terms.is_empty() {
         return true;
     }
-    video_folders(video, videos_root).iter().any(|folder| {
-        let folder = folder.to_lowercase();
-        folder == filter
-            || folder
-                .strip_prefix(&filter)
-                .is_some_and(|rest| rest.starts_with('/'))
+    let folders = video_folders(video, videos_root);
+    let candidates: Vec<String> = if folders.is_empty() {
+        if base.is_empty() {
+            vec![String::new()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        folders
+            .into_iter()
+            .filter_map(|folder| {
+                let folder = folder.trim_matches('/').to_lowercase();
+                if base.is_empty() {
+                    Some(folder)
+                } else if folder == base {
+                    Some(String::new())
+                } else {
+                    folder.strip_prefix(&format!("{base}/")).map(str::to_string)
+                }
+            })
+            .collect()
+    };
+    candidates.into_iter().any(|relative| {
+        if direct_only && !relative.is_empty() {
+            return false;
+        }
+        relative.is_empty() || !terms.iter().any(|term| relative.contains(term))
     })
 }
 
@@ -4045,19 +4820,19 @@ fn push_styled_cells(spans: &mut Vec<Span<'static>>, cells: &[(char, Style)]) {
     }
 }
 
-fn border_visual(current: bool, marked: bool, playing: bool) -> (Color, BorderType, bool) {
-    if playing {
-        return (
-            Color::Green,
-            if marked {
-                BorderType::Double
-            } else {
-                BorderType::Rounded
-            },
-            current,
-        );
-    }
-    let border_type = if marked {
+fn border_visual(
+    current: bool,
+    marked: bool,
+    playing: bool,
+    playlist: bool,
+) -> (Color, BorderType, bool) {
+    let border_type = if playing {
+        if marked {
+            BorderType::Double
+        } else {
+            BorderType::Rounded
+        }
+    } else if marked {
         BorderType::Double
     } else if current {
         BorderType::Thick
@@ -4066,8 +4841,12 @@ fn border_visual(current: bool, marked: bool, playing: bool) -> (Color, BorderTy
     };
     let color = if current {
         Color::Yellow
+    } else if playing {
+        PLAYING_COLOR
     } else if marked {
         Color::Magenta
+    } else if playlist {
+        PLAYLIST_COLOR
     } else {
         Color::DarkGray
     };
@@ -4141,35 +4920,6 @@ fn fit_square_cells(max_w_px: u32, max_h_px: u32, font_w: u16, font_h: u16) -> (
     }
     let (_, _, _, cols, rows) = best.unwrap_or((0, 0, 0, 1, 1));
     (cols as u16, rows as u16)
-}
-
-fn square_image_cells(target_px: u16, font_w: u16, font_h: u16) -> (u16, u16) {
-    let fw = font_w.max(1) as u32;
-    let fh = font_h.max(1) as u32;
-    let target = target_px.max(1) as u32;
-    let approx_cols = ((target + fw / 2) / fw).max(1);
-    let start = approx_cols.saturating_sub(4).max(1);
-    let end = approx_cols.saturating_add(4);
-    let mut best: Option<(u32, u32, u32, u32)> = None;
-    for cols in start..=end {
-        let width = cols * fw;
-        let approx_rows = ((width + fh / 2) / fh).max(1);
-        for rows in approx_rows.saturating_sub(1).max(1)..=approx_rows.saturating_add(1) {
-            let height = rows * fh;
-            let pixel_diff = width.abs_diff(height);
-            let size_diff = width.max(height).abs_diff(target);
-            if best.is_none_or(|(best_diff, best_size, _, _)| {
-                (pixel_diff, size_diff) < (best_diff, best_size)
-            }) {
-                best = Some((pixel_diff, size_diff, cols, rows));
-            }
-        }
-    }
-    let (_, _, cols, rows) = best.unwrap_or((0, 0, approx_cols, 1));
-    (
-        cols.min(u16::MAX as u32) as u16,
-        rows.min(u16::MAX as u32) as u16,
-    )
 }
 
 fn fit_content_rect(area: Rect, aspect: f64, font_w: u16, font_h: u16) -> Rect {
@@ -4249,15 +4999,221 @@ fn music_state_icon(session: &MusicSession) -> &'static str {
     }
 }
 
-fn shorten_for_display(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
+fn shorten_for_display(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max_width {
         return text.to_string();
     }
-    if max_chars <= 3 {
-        return text.chars().take(max_chars).collect();
+    if max_width <= 3 {
+        let mut out = String::new();
+        let mut used = 0usize;
+        for ch in text.chars() {
+            let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + width > max_width {
+                break;
+            }
+            out.push(ch);
+            used += width;
+        }
+        return out;
     }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
+    let budget = max_width - 3;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + width > budget {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
     out.push_str("...");
     out
+}
+
+fn single_line_title(text: &str, max_width: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    shorten_for_display(&normalized, max_width)
+}
+
+fn divider_line(width: usize, label: &str) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let line_style = Style::default().fg(Color::DarkGray);
+    let padded = format!(" {label} ");
+    let label = if UnicodeWidthStr::width(padded.as_str()) <= width {
+        padded
+    } else {
+        shorten_for_display(label, width)
+    };
+    let label_width = UnicodeWidthStr::width(label.as_str());
+    let remaining = width.saturating_sub(label_width);
+    let left = remaining / 2;
+    let right = remaining - left;
+    let mut spans = Vec::with_capacity(3);
+    if left > 0 {
+        spans.push(Span::styled("─".repeat(left), line_style));
+    }
+    spans.push(Span::styled(label, Style::default().fg(Color::Gray)));
+    if right > 0 {
+        spans.push(Span::styled("─".repeat(right), line_style));
+    }
+    Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn video_in_folder(folder: Option<&str>) -> Video {
+        Video {
+            key: "test".to_string(),
+            url: None,
+            fingerprint: None,
+            title: None,
+            ext: None,
+            format_id: None,
+            thumb_path: None,
+            thumb_checksum: None,
+            source: "test".to_string(),
+            frame_timestamp: None,
+            duration: None,
+            width: None,
+            height: None,
+            codec: None,
+            size: None,
+            updated_at: 0,
+            folder: folder.map(str::to_string),
+            locations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn folder_filter_parses_exclusions() {
+        assert_eq!(
+            FolderFilter::parse("  music  !live !* ").to_filter_string(),
+            "music !live !*"
+        );
+        assert_eq!(
+            FolderFilter::parse("!live"),
+            FolderFilter {
+                folder: String::new(),
+                terms: vec!["live".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn folder_filter_matches_folders_and_exclusions() {
+        let root = Path::new("/videos");
+        let filter = FolderFilter::parse("music !live !*");
+        assert!(video_matches_filter(
+            &video_in_folder(Some("music")),
+            &filter,
+            root
+        ));
+        assert!(!video_matches_filter(
+            &video_in_folder(Some("music/live")),
+            &filter,
+            root
+        ));
+        assert!(!video_matches_filter(
+            &video_in_folder(Some("music/live/sub")),
+            &filter,
+            root
+        ));
+        assert!(!video_matches_filter(
+            &video_in_folder(Some("music/concert")),
+            &filter,
+            root
+        ));
+
+        let exclude_only = FolderFilter::parse("!live");
+        assert!(!video_matches_filter(
+            &video_in_folder(Some("music/concert/live")),
+            &exclude_only,
+            root
+        ));
+        assert!(video_matches_filter(
+            &video_in_folder(Some("music/concert")),
+            &exclude_only,
+            root
+        ));
+
+        let exclude_only = FolderFilter::parse("!clip");
+        assert!(!video_matches_filter(
+            &video_in_folder(Some("music/clips/live")),
+            &exclude_only,
+            root
+        ));
+        assert!(video_matches_filter(
+            &video_in_folder(Some("music/live")),
+            &exclude_only,
+            root
+        ));
+
+        let direct_only = FolderFilter::parse("music !*");
+        assert!(!video_matches_filter(
+            &video_in_folder(Some("music/live/sub")),
+            &direct_only,
+            root
+        ));
+        assert!(video_matches_filter(
+            &video_in_folder(Some("music")),
+            &direct_only,
+            root
+        ));
+
+        let default_filter = FolderFilter::parse(VIDEO_DEFAULT_FILTER);
+        assert!(!video_matches_filter(
+            &video_in_folder(Some("music/song")),
+            &default_filter,
+            root
+        ));
+        assert!(!video_matches_filter(
+            &video_in_folder(Some("xxx/clip")),
+            &default_filter,
+            root
+        ));
+        assert!(video_matches_filter(
+            &video_in_folder(Some("documentaries/clip")),
+            &default_filter,
+            root
+        ));
+    }
+
+    #[test]
+    fn video_filters_toggle_and_combine() {
+        let mut online = video_in_folder(None);
+        online.url = Some("https://example.com/video".to_string());
+        let local_only = VideoFilters {
+            only_local: true,
+            ..Default::default()
+        };
+        assert!(!video_matches_filters(&online, local_only));
+
+        let only_url = VideoFilters {
+            only_url: true,
+            ..Default::default()
+        };
+        assert!(video_matches_filters(&online, only_url));
+
+        let missing_local = VideoFilters {
+            missing_local: true,
+            ..Default::default()
+        };
+        assert!(video_matches_filters(&online, missing_local));
+
+        let local_offline = video_in_folder(None);
+        assert!(!video_matches_filters(&local_offline, missing_local));
+        assert!(video_matches_filters(
+            &local_offline,
+            VideoFilters::default()
+        ));
+    }
 }

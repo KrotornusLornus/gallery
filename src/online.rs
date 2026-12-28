@@ -14,11 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DOWNLOAD_DEFAULT_HEIGHT: u32 = 480;
 
-/// Download quality menu order: 480p (default), Best/no cap, 2160p, 1080p,
-/// 720p, 360p, 240p.
+/// Download quality menu order: 480p (default), Best/no cap, Audio only,
+/// 2160p, 1080p, 720p, 360p, 240p. Height 0 is the audio-only sentinel.
 pub const DOWNLOAD_QUALITY_PRESETS: &[Option<u32>] = &[
     Some(480),
     None,
+    Some(0),
     Some(2160),
     Some(1080),
     Some(720),
@@ -30,6 +31,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn quality_label(height: Option<u32>) -> String {
     match height {
+        Some(0) => "Audio only".to_string(),
         Some(height) => format!("{height}p"),
         None => "Best (no cap)".to_string(),
     }
@@ -37,6 +39,7 @@ pub fn quality_label(height: Option<u32>) -> String {
 
 pub fn format_selector(max_height: Option<u32>) -> String {
     match max_height {
+        Some(0) => "bestaudio/best".to_string(),
         Some(height) if height > 0 => {
             format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]/best")
         }
@@ -152,6 +155,25 @@ fn trim_url(raw: &str) -> &str {
         }
     }
     value
+}
+
+pub fn write_clipboard(text: &str) -> Result<()> {
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("run wl-copy (is wl-clipboard installed?)")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .context("write text to wl-copy")?;
+    }
+    let status = child.wait().context("wait for wl-copy")?;
+    if !status.success() {
+        bail!("wl-copy failed ({status})");
+    }
+    Ok(())
 }
 
 pub fn read_clipboard_urls() -> Result<Vec<String>> {
@@ -668,6 +690,7 @@ mod tests {
             vec![
                 "480p",
                 "Best (no cap)",
+                "Audio only",
                 "2160p",
                 "1080p",
                 "720p",
@@ -675,5 +698,6 @@ mod tests {
                 "240p"
             ]
         );
+        assert_eq!(format_selector(Some(0)), "bestaudio/best");
     }
 }

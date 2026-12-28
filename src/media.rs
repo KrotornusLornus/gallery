@@ -87,7 +87,12 @@ fn parse_probe(json: &Value, path: &Path) -> Result<ProbeInfo> {
                     .unwrap_or(0)
                     == 0
         })
-        .ok_or_else(|| anyhow!("no video stream found in {}", path.display()))?;
+        .or_else(|| {
+            streams
+                .iter()
+                .find(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("audio"))
+        })
+        .ok_or_else(|| anyhow!("no video or audio stream found in {}", path.display()))?;
 
     let format = json.get("format");
     let duration = json_number(stream.get("duration"))

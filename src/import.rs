@@ -185,7 +185,7 @@ fn import_local_file_core(
             .as_deref()
             .map(|name| config.thumb_file(name).is_file())
             .unwrap_or(false);
-        if !thumb_present {
+        if !thumb_present && (info.width.is_some() || info.height.is_some()) {
             let (thumb, effective_ts) = media::generate_thumbnail(
                 &canonical,
                 &config.thumbs_dir(),

@@ -40,7 +40,8 @@ the TUI.
 - =ffmpeg= and =ffprobe= on =PATH= for local video metadata and thumbnails.
 - =mpv= for video playback and music mode.
 - =yt-dlp= for online imports and downloads.
-- =cliphist= for clipboard URL imports (optional).
+- =wl-copy= (=wl-clipboard=) for copying URLs and paths, and =cliphist= for
+  clipboard URL imports (optional).
 - A terminal with graphics support for full image rendering; half-block
   fallback works without it.
 
@@ -59,13 +60,16 @@ The release binary is =target/release/gallery=.
 - =Shift+h= / =Shift+l= :: previous/next page.
 - =Enter= :: play selected or marked videos.
 - =Space= / =Shift+Space= :: mark one / mark all visible.
-- =Tab= :: toggle music mode.
+- =Tab= :: toggle music mode; each mode keeps its own folder filter, selection, cursor, and playback state.
 - =a= in music mode :: append selection to the music playlist.
-- =p=, =0/9=, =,/.=, =Shift+arrows= :: pause, volume, seek, and queue controls in music mode.
-- =/= :: fuzzy folder search.
+- =p=, =0/9=, =,/.=, =Shift+arrows=, =r= :: pause, volume, seek, queue controls, and random playlist mode in music mode.
+- =/= :: fuzzy folder search; add =!term= to hide matching subfolders and =!*= for direct videos only. Normal mode starts with =!xxx !music=; music mode defaults to the =music= folder.
+- =Alt+f= :: horizontal filter menu (toggle sort order, only URL, only local, missing local).
 - =s= :: scan the videos folder.
-- =Shift+i= / =Shift+u= :: import URLs / download online videos.
+- =Shift+i= / =Shift+u= :: import URLs / download online videos to =~/Videos= root (quality or audio-only).
 - =Shift+m= :: move or assign selected records to a folder.
+- =y= / =Shift+y= :: copy current URL / local path to clipboard.
+- =d= / =Shift+d= :: hide current thumbnail / open delete menu.
 - =i= :: show video details; =?= :: show full help.
 - =q= or =Esc= :: quit.
 
