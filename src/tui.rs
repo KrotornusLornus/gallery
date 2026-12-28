@@ -3912,27 +3912,9 @@ impl App {
     }
 
     fn open_search(&mut self) {
-        self.search_input = self.query.trim().to_string();
-        let parsed = FolderFilter::parse(&self.search_input);
-        self.search_cursor = if parsed.folder.is_empty() {
-            0
-        } else {
-            self.search_input
-                .split('!')
-                .next()
-                .unwrap_or("")
-                .trim_end()
-                .chars()
-                .count()
-        };
-        self.folder_index = if parsed.folder.is_empty() {
-            0
-        } else {
-            self.folder_finder_entries()
-                .iter()
-                .position(|entry| entry.folder.eq_ignore_ascii_case(&parsed.folder))
-                .unwrap_or(0)
-        };
+        self.search_input.clear();
+        self.search_cursor = 0;
+        self.folder_index = 0;
         self.search_open = true;
     }
 
