@@ -67,6 +67,7 @@ The release binary is =target/release/gallery=.
 - =Alt+f= :: horizontal filter menu (toggle sort order, only URL, only local, missing local).
 - =s= :: scan the videos folder.
 - =Shift+i= / =Shift+u= :: import URLs / download online videos to =~/Videos= root (quality or audio-only).
+- =e= :: edit selected video title or URL.
 - =Shift+m= :: move or assign selected records to a folder.
 - =y= / =Shift+y= :: copy current URL / local path to clipboard.
 - =d= / =Shift+d= :: hide current thumbnail / open delete menu.

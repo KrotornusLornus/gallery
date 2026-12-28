@@ -118,6 +118,12 @@ struct VideoFilters {
     missing_local: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditField {
+    Title,
+    Url,
+}
+
 struct FolderFinderEntry {
     label: String,
     folder: String,
@@ -254,6 +260,7 @@ struct UrlImportPicker {
     marked: HashSet<usize>,
     query: String,
     index: usize,
+    edit_key: Option<String>,
 }
 
 impl UrlImportPicker {
@@ -263,6 +270,17 @@ impl UrlImportPicker {
             marked: HashSet::new(),
             query: String::new(),
             index: 0,
+            edit_key: None,
+        }
+    }
+
+    fn new_for_edit(urls: Vec<String>, key: String) -> Self {
+        Self {
+            urls,
+            marked: HashSet::new(),
+            query: String::new(),
+            index: 0,
+            edit_key: Some(key),
         }
     }
 
@@ -495,6 +513,15 @@ struct App {
     download_rx: Option<Receiver<std::result::Result<DownloadSummary, String>>>,
     online_menu_open: bool,
     online_menu_index: usize,
+    edit_menu_open: bool,
+    edit_menu_index: usize,
+    edit_url_menu_open: bool,
+    edit_url_menu_index: usize,
+    edit_field: Option<EditField>,
+    edit_input: String,
+    edit_cursor: usize,
+    edit_target_key: Option<String>,
+    clipboard_edit_key: Option<String>,
     online_url_picker: Option<UrlImportPicker>,
     url_list_open: bool,
     url_list_input: String,
@@ -550,6 +577,15 @@ impl App {
             download_rx: None,
             online_menu_open: false,
             online_menu_index: 0,
+            edit_menu_open: false,
+            edit_menu_index: 0,
+            edit_url_menu_open: false,
+            edit_url_menu_index: 0,
+            edit_field: None,
+            edit_input: String::new(),
+            edit_cursor: 0,
+            edit_target_key: None,
+            clipboard_edit_key: None,
             online_url_picker: None,
             url_list_open: false,
             url_list_input: String::new(),
@@ -698,13 +734,17 @@ impl App {
         match receiver.try_recv() {
             Ok(result) => {
                 self.clipboard_rx = None;
+                let edit_key = self.clipboard_edit_key.take();
                 match result {
                     Ok(urls) if urls.is_empty() => {
                         self.show_notice("No HTTP/HTTPS URLs in clipboard history".to_string());
                     }
                     Ok(urls) => {
                         let count = urls.len();
-                        self.online_url_picker = Some(UrlImportPicker::new(urls));
+                        self.online_url_picker = Some(match edit_key {
+                            Some(key) => UrlImportPicker::new_for_edit(urls, key),
+                            None => UrlImportPicker::new(urls),
+                        });
                         self.show_notice(format!("Clipboard URLs: {count} found"));
                         self.needs_clear = true;
                     }
@@ -717,6 +757,7 @@ impl App {
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
                 self.clipboard_rx = None;
+                self.clipboard_edit_key = None;
                 self.status = "Clipboard failed: worker disconnected".to_string();
                 true
             }
@@ -824,26 +865,218 @@ impl App {
         self.status = text;
     }
 
+    fn edit_menu_entries(&self) -> Vec<String> {
+        vec!["Title".to_string(), "URL".to_string()]
+    }
+
+    fn edit_url_menu_entries(&self) -> Vec<String> {
+        vec!["Manual".to_string(), "Clipboard".to_string()]
+    }
+
+    fn open_edit_menu(&mut self) {
+        if self.items.get(self.current).is_none() {
+            self.status = "No video selected".to_string();
+            return;
+        }
+        self.edit_menu_open = true;
+        self.edit_menu_index = 0;
+        self.status = "Edit: choose title or URL".to_string();
+    }
+
+    fn close_edit_input(&mut self) {
+        self.edit_field = None;
+        self.edit_input.clear();
+        self.edit_cursor = 0;
+        self.edit_target_key = None;
+    }
+
+    fn cancel_edit(&mut self) {
+        self.edit_menu_open = false;
+        self.edit_menu_index = 0;
+        self.edit_url_menu_open = false;
+        self.edit_url_menu_index = 0;
+        self.close_edit_input();
+        self.status = "Edit cancelled".to_string();
+    }
+
+    fn cancel_edit_url_menu(&mut self) {
+        self.edit_url_menu_open = false;
+        self.edit_url_menu_index = 0;
+        self.edit_target_key = None;
+        self.status = "Edit cancelled".to_string();
+    }
+
+    fn choose_edit_menu(&mut self, option: usize) {
+        let Some(key) = self.items.get(self.current).map(|video| video.key.clone()) else {
+            self.edit_menu_open = false;
+            self.status = "No video selected".to_string();
+            return;
+        };
+        self.edit_menu_open = false;
+        self.edit_menu_index = 0;
+        self.edit_input.clear();
+        self.edit_cursor = 0;
+        self.edit_target_key = Some(key);
+        if option == 0 {
+            self.edit_field = Some(EditField::Title);
+            self.status = "Edit title: Enter save, Esc cancel".to_string();
+        } else {
+            self.edit_url_menu_open = true;
+            self.edit_url_menu_index = 0;
+            self.status = "Edit URL: choose manual or clipboard".to_string();
+        }
+    }
+
+    fn choose_edit_url_menu(&mut self, option: usize) {
+        self.edit_url_menu_open = false;
+        self.edit_url_menu_index = 0;
+        let Some(key) = self.edit_target_key.clone() else {
+            self.status = "No video selected".to_string();
+            return;
+        };
+        if option == 0 {
+            self.edit_field = Some(EditField::Url);
+            self.edit_input.clear();
+            self.edit_cursor = 0;
+            self.status = "Edit URL: Enter save, Esc cancel".to_string();
+        } else {
+            self.edit_target_key = None;
+            self.start_clipboard_read(Some(key));
+        }
+    }
+
+    fn commit_edit_title(&mut self) {
+        let title = self.edit_input.trim().to_string();
+        if title.is_empty() {
+            self.status = "Title cannot be empty".to_string();
+            return;
+        }
+        let Some(key) = self.edit_target_key.clone() else {
+            return;
+        };
+        let Some(mut video) = self.items.iter().find(|video| video.key == key).cloned() else {
+            self.status = "Selected video no longer exists".to_string();
+            return;
+        };
+        if video.title.as_deref() == Some(title.as_str()) {
+            self.close_edit_input();
+            self.status = "Title unchanged".to_string();
+            return;
+        }
+        video.title = Some(title.clone());
+        video.updated_at = now_unix();
+        match self.lib.update_video(&video) {
+            Ok(()) => {
+                self.close_edit_input();
+                if let Err(error) = self.refresh() {
+                    self.status = format!("Refresh failed: {error:#}");
+                } else {
+                    self.status = format!("Title updated: {title}");
+                }
+            }
+            Err(error) => {
+                self.status = format!("Title update failed: {error:#}");
+            }
+        }
+    }
+
+    fn save_video_url(&mut self, key: &str, url: Option<String>) -> Result<bool> {
+        let Some(mut video) = self.items.iter().find(|video| video.key == key).cloned() else {
+            bail!("Selected video no longer exists");
+        };
+        if video.url == url {
+            return Ok(false);
+        }
+        video.url = url;
+        video.updated_at = now_unix();
+        self.lib.update_video(&video)?;
+        self.refresh()?;
+        Ok(true)
+    }
+
+    fn commit_edit_url(&mut self) {
+        let Some(key) = self.edit_target_key.clone() else {
+            return;
+        };
+        let raw = self.edit_input.trim();
+        let url = if raw.is_empty() {
+            None
+        } else {
+            match online::normalize_url(raw) {
+                Some(url) => Some(url),
+                None => {
+                    self.status = "Enter a valid HTTP/HTTPS URL".to_string();
+                    return;
+                }
+            }
+        };
+        match self.save_video_url(&key, url.clone()) {
+            Ok(changed) => {
+                self.close_edit_input();
+                if !changed {
+                    self.status = "URL unchanged".to_string();
+                } else if let Some(url) = url {
+                    self.status = format!("URL updated: {url}");
+                } else {
+                    self.status = "URL cleared".to_string();
+                }
+            }
+            Err(error) => {
+                self.status = format!("URL update failed: {error:#}");
+            }
+        }
+    }
+
+    fn commit_clipboard_url(&mut self, key: &str, raw: &str) {
+        let Some(url) = online::normalize_url(raw) else {
+            self.status = "Clipboard URL is not a valid HTTP/HTTPS URL".to_string();
+            return;
+        };
+        match self.save_video_url(key, Some(url.clone())) {
+            Ok(changed) => {
+                self.close_edit_input();
+                if changed {
+                    self.status = format!("URL updated: {url}");
+                } else {
+                    self.status = "URL unchanged".to_string();
+                }
+            }
+            Err(error) => {
+                self.status = format!("URL update failed: {error:#}");
+            }
+        }
+    }
+
+    fn cancel_edit_input(&mut self) {
+        self.close_edit_input();
+        self.status = "Edit cancelled".to_string();
+    }
+
     fn open_online_menu(&mut self) {
         self.online_menu_open = true;
         self.online_menu_index = 0;
         self.status = "URL import: choose a source".to_string();
     }
 
+    fn start_clipboard_read(&mut self, edit_key: Option<String>) {
+        if self.clipboard_rx.is_some() {
+            self.status = "Clipboard read already running".to_string();
+            return;
+        }
+        self.clipboard_edit_key = edit_key;
+        let (sender, receiver) = mpsc::channel();
+        self.clipboard_rx = Some(receiver);
+        self.status = "Reading clipboard history...".to_string();
+        std::thread::spawn(move || {
+            let result = online::read_clipboard_urls().map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+    }
+
     fn choose_online_menu(&mut self, option: usize) {
         self.online_menu_open = false;
         if option == 0 {
-            if self.clipboard_rx.is_some() {
-                self.status = "Clipboard read already running".to_string();
-                return;
-            }
-            let (sender, receiver) = mpsc::channel();
-            self.clipboard_rx = Some(receiver);
-            self.status = "Reading clipboard history...".to_string();
-            std::thread::spawn(move || {
-                let result = online::read_clipboard_urls().map_err(|error| format!("{error:#}"));
-                let _ = sender.send(result);
-            });
+            self.start_clipboard_read(None);
         } else {
             self.url_list_open = true;
             self.url_list_input.clear();
@@ -1054,7 +1287,6 @@ impl App {
             "Move {} video(s): choose destination folder",
             self.move_folder_targets.len()
         );
-        self.needs_clear = true;
     }
 
     fn move_folder_entries(&self) -> Vec<MoveFolderEntry> {
@@ -1129,20 +1361,17 @@ impl App {
         self.move_folder_index = 0;
         self.move_folder_targets.clear();
         self.status = "Move cancelled".to_string();
-        self.needs_clear = true;
     }
 
     fn commit_move_folder(&mut self) {
         let raw = self.move_folder_input.trim().to_string();
         if let Err(error) = parse_folder_path(&raw) {
             self.status = format!("Invalid folder: {error}");
-            self.needs_clear = true;
             return;
         }
         let entries = self.move_folder_entries();
         if entries.is_empty() {
             self.status = "No matching destination folder".to_string();
-            self.needs_clear = true;
             return;
         }
         let selected = entries[self.move_folder_index.min(entries.len() - 1)]
@@ -1638,8 +1867,6 @@ impl App {
             self.draw_info(frame, area);
         } else if self.show_help {
             self.draw_help(frame, area);
-        } else if self.move_folder_open {
-            self.draw_move_folder(frame, area);
         } else if self.online_url_picker.is_some() {
             self.draw_url_picker(frame, area);
         } else if self.url_list_open {
@@ -1952,6 +2179,22 @@ impl App {
             self.draw_search(frame, area);
             return;
         }
+        if self.edit_menu_open {
+            self.draw_edit_menu(frame, area);
+            return;
+        }
+        if self.edit_url_menu_open {
+            self.draw_edit_url_menu(frame, area);
+            return;
+        }
+        if self.edit_field.is_some() {
+            self.draw_edit_input(frame, area);
+            return;
+        }
+        if self.move_folder_open {
+            self.draw_move_folder(frame, area);
+            return;
+        }
         if self.delete_menu_open {
             self.draw_delete_menu(frame, area);
             return;
@@ -2165,6 +2408,7 @@ impl App {
             ),
             Line::from("Folders       / fuzzy find, !term exclude, !* direct only; Shift+m move"),
             Line::from("URL import    Shift+i clipboard history URLs or URL list"),
+            Line::from("Edit          e edit selected video title or URL"),
             Line::from(
                 "Download      Shift+u selected/current (quality or audio-only) to Videos root",
             ),
@@ -2185,6 +2429,58 @@ impl App {
             )),
         ];
         Self::draw_popup(frame, area, "Help", lines, 74);
+    }
+
+    fn draw_edit_menu(&self, frame: &mut Frame, area: Rect) {
+        let options = self.edit_menu_entries();
+        self.draw_choice_bar(
+            frame,
+            area,
+            "Edit>",
+            Color::Yellow,
+            &options,
+            self.edit_menu_index.min(options.len().saturating_sub(1)),
+        );
+    }
+
+    fn draw_edit_url_menu(&self, frame: &mut Frame, area: Rect) {
+        let options = self.edit_url_menu_entries();
+        self.draw_choice_bar(
+            frame,
+            area,
+            "URL>",
+            Color::Yellow,
+            &options,
+            self.edit_url_menu_index
+                .min(options.len().saturating_sub(1)),
+        );
+    }
+
+    fn draw_edit_input(&self, frame: &mut Frame, area: Rect) {
+        let prompt = match self.edit_field {
+            Some(EditField::Title) => "Title> ",
+            Some(EditField::Url) => "URL> ",
+            None => return,
+        };
+        let margin = SIDE_MARGIN.min(area.width / 2);
+        let text_width = area.width.saturating_sub(margin * 2);
+        if text_width == 0 {
+            return;
+        }
+        let text_x = area.x + margin;
+        let y = area.y;
+        let prompt_width = prompt.chars().count() as u16;
+        let input_width = text_width.saturating_sub(prompt_width + 1) as usize;
+        let (before, after) = input_window(&self.edit_input, self.edit_cursor, input_width);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prompt, Style::default().fg(Color::Yellow)),
+                Span::raw(before),
+                Span::styled("_", Style::default().fg(Color::Yellow)),
+                Span::raw(after),
+            ])),
+            Rect::new(text_x, y, text_width, 1),
+        );
     }
 
     fn draw_search(&self, frame: &mut Frame, area: Rect) {
@@ -2329,65 +2625,16 @@ impl App {
         } else {
             self.move_folder_index.min(entries.len() - 1)
         };
-        let mut lines: Vec<Line<'static>> = vec![
-            Line::from(format!(
-                "Moving {} video(s); destination is relative to {}",
-                self.move_folder_targets.len(),
-                self.config.videos_root.display()
-            )),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("Move to: ", Style::default().fg(Color::Yellow)),
-                Span::raw(self.move_folder_input.clone()),
-                Span::styled("_", Style::default().fg(Color::Yellow)),
-            ]),
-            Line::from(""),
-        ];
-        let window = 12usize;
-        let mut shown = 0usize;
-        if let Err(error) = parse_folder_path(self.move_folder_input.trim()) {
-            lines.push(Line::from(Span::styled(
-                format!("Invalid folder: {error}"),
-                Style::default().fg(Color::Red),
-            )));
-            shown = 1;
-        } else if entries.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "No matching folders; type a new relative folder path",
-                Style::default().fg(Color::Gray),
-            )));
-            shown = 1;
-        } else {
-            let start = selected
-                .saturating_sub(window / 2)
-                .min(entries.len().saturating_sub(window));
-            let end = (start + window).min(entries.len());
-            for (index, entry) in entries.iter().enumerate().take(end).skip(start) {
-                let text = if index == selected {
-                    format!("> {}", entry.label)
-                } else {
-                    format!("  {}", entry.label)
-                };
-                let style = if index == selected {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                lines.push(Line::from(Span::styled(text, style)));
-                shown += 1;
-            }
-        }
-        for _ in shown..window {
-            lines.push(Line::from(""));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Enter: move/assign  Esc: cancel  Up/Down: select  Ctrl+U: clear",
-            Style::default().fg(Color::DarkGray),
-        )));
-        Self::draw_popup(frame, area, "Move to folder", lines, 88);
+        let options: Vec<String> =
+            if let Err(error) = parse_folder_path(self.move_folder_input.trim()) {
+                vec![format!("Invalid folder: {error}")]
+            } else if entries.is_empty() {
+                vec!["No matching folders; type a new relative folder path".to_string()]
+            } else {
+                entries.into_iter().map(|entry| entry.label).collect()
+            };
+        let prompt = format!("Move to> {}_", self.move_folder_input);
+        self.draw_choice_bar(frame, area, &prompt, Color::Yellow, &options, selected);
     }
 
     fn draw_choice_bar(
@@ -2544,6 +2791,7 @@ impl App {
         let Some(picker) = self.online_url_picker.as_ref() else {
             return;
         };
+        let single = picker.edit_key.is_some();
         let filtered = picker.filtered();
         let selected = if filtered.is_empty() {
             0
@@ -2564,12 +2812,17 @@ impl App {
                 Style::default().fg(Color::Gray),
             )));
         } else {
-            lines.push(Line::from(Span::styled(
+            let count_label = if single {
+                format!("{} matching URL(s)", filtered.len())
+            } else {
                 format!(
                     "{} matching URL(s) | {} marked",
                     filtered.len(),
                     picker.marked.len()
-                ),
+                )
+            };
+            lines.push(Line::from(Span::styled(
+                count_label,
                 Style::default().fg(Color::Gray),
             )));
             let start = selected
@@ -2578,9 +2831,8 @@ impl App {
             let end = (start + window).min(filtered.len());
             for (position, global_index) in filtered.iter().enumerate().take(end).skip(start) {
                 let is_current = position == selected;
-                let is_marked = picker.marked.contains(global_index);
+                let is_marked = !single && picker.marked.contains(global_index);
                 let marker = if is_current { ">" } else { " " };
-                let check = if is_marked { "[x]" } else { "[ ]" };
                 let url = shorten_for_display(&picker.urls[*global_index], 96);
                 let style = if is_current {
                     Style::default()
@@ -2591,10 +2843,13 @@ impl App {
                 } else {
                     Style::default().fg(Color::White)
                 };
-                lines.push(Line::from(Span::styled(
-                    format!("{marker} {check} {url}"),
-                    style,
-                )));
+                let label = if single {
+                    format!("{marker} {url}")
+                } else {
+                    let check = if is_marked { "[x]" } else { "[ ]" };
+                    format!("{marker} {check} {url}")
+                };
+                lines.push(Line::from(Span::styled(label, style)));
                 shown += 1;
             }
         }
@@ -2602,8 +2857,13 @@ impl App {
             lines.push(Line::from(""));
         }
         lines.push(Line::from(""));
+        let hint = if single {
+            "Enter: use URL  Esc: cancel"
+        } else {
+            "Space: mark  Enter: import current/marked  Ctrl+A: mark shown  Esc: cancel"
+        };
         lines.push(Line::from(Span::styled(
-            "Space: mark  Enter: import current/marked  Ctrl+A: mark shown  Esc: cancel",
+            hint,
             Style::default().fg(Color::DarkGray),
         )));
         Self::draw_popup(frame, area, "Clipboard URLs", lines, 108);
@@ -2818,12 +3078,140 @@ impl App {
             }
             return;
         }
+        if self.edit_field.is_some() {
+            let field = self.edit_field;
+            match key.code {
+                KeyCode::Esc => {
+                    self.cancel_edit_input();
+                    return;
+                }
+                KeyCode::Enter if !alt && !ctrl => {
+                    match field {
+                        Some(EditField::Title) => self.commit_edit_title(),
+                        Some(EditField::Url) => self.commit_edit_url(),
+                        None => {}
+                    }
+                    return;
+                }
+                KeyCode::Left if !alt && !ctrl => {
+                    let length = self.edit_input.chars().count();
+                    self.edit_cursor = self.edit_cursor.min(length).saturating_sub(1);
+                    return;
+                }
+                KeyCode::Right if !alt && !ctrl => {
+                    let length = self.edit_input.chars().count();
+                    self.edit_cursor = (self.edit_cursor.min(length) + 1).min(length);
+                    return;
+                }
+                KeyCode::Home if !alt && !ctrl => {
+                    self.edit_cursor = 0;
+                    return;
+                }
+                KeyCode::End if !alt && !ctrl => {
+                    self.edit_cursor = self.edit_input.chars().count();
+                    return;
+                }
+                KeyCode::Backspace => {
+                    let length = self.edit_input.chars().count();
+                    let cursor = self.edit_cursor.min(length);
+                    if cursor > 0 {
+                        let start = byte_index_for_char(&self.edit_input, cursor - 1);
+                        let end = byte_index_for_char(&self.edit_input, cursor);
+                        self.edit_input.replace_range(start..end, "");
+                        self.edit_cursor = cursor - 1;
+                    }
+                    return;
+                }
+                KeyCode::Char('u') | KeyCode::Char('U') if ctrl && !alt => {
+                    self.edit_input.clear();
+                    self.edit_cursor = 0;
+                    return;
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    let length = self.edit_input.chars().count();
+                    let cursor = self.edit_cursor.min(length);
+                    let at = byte_index_for_char(&self.edit_input, cursor);
+                    self.edit_input.insert(at, c);
+                    self.edit_cursor = cursor + 1;
+                    return;
+                }
+                _ => {
+                    return;
+                }
+            }
+        }
+        if self.edit_url_menu_open {
+            let count = self.edit_url_menu_entries().len().max(1);
+            match key.code {
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('h')
+                    if !alt && !ctrl =>
+                {
+                    self.edit_url_menu_index = (self.edit_url_menu_index + count - 1) % count;
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('l')
+                    if !alt && !ctrl =>
+                {
+                    self.edit_url_menu_index = (self.edit_url_menu_index + 1) % count;
+                }
+                KeyCode::Tab if !alt && !ctrl => {
+                    self.edit_url_menu_index =
+                        (self.edit_url_menu_index + if shift { count - 1 } else { 1 }) % count;
+                }
+                KeyCode::BackTab if !alt && !ctrl => {
+                    self.edit_url_menu_index = (self.edit_url_menu_index + count - 1) % count;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if !alt && !ctrl => {
+                    let option = self.edit_url_menu_index.min(count - 1);
+                    self.choose_edit_url_menu(option);
+                }
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.cancel_edit_url_menu();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.edit_menu_open {
+            let count = self.edit_menu_entries().len().max(1);
+            match key.code {
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('h')
+                    if !alt && !ctrl =>
+                {
+                    self.edit_menu_index = (self.edit_menu_index + count - 1) % count;
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('l')
+                    if !alt && !ctrl =>
+                {
+                    self.edit_menu_index = (self.edit_menu_index + 1) % count;
+                }
+                KeyCode::Tab if !alt && !ctrl => {
+                    self.edit_menu_index =
+                        (self.edit_menu_index + if shift { count - 1 } else { 1 }) % count;
+                }
+                KeyCode::BackTab if !alt && !ctrl => {
+                    self.edit_menu_index = (self.edit_menu_index + count - 1) % count;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if !alt && !ctrl => {
+                    let option = self.edit_menu_index.min(count - 1);
+                    self.choose_edit_menu(option);
+                }
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.cancel_edit();
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.move_folder_open {
             match key.code {
                 KeyCode::Esc => self.cancel_move_folder(),
                 KeyCode::Enter if !alt && !ctrl => self.commit_move_folder(),
-                KeyCode::Up if !alt && !ctrl => self.move_folder_cursor(-1),
-                KeyCode::Down if !alt && !ctrl => self.move_folder_cursor(1),
+                KeyCode::Up | KeyCode::Left if !alt && !ctrl => self.move_folder_cursor(-1),
+                KeyCode::Down | KeyCode::Right if !alt && !ctrl => self.move_folder_cursor(1),
+                KeyCode::Tab if !alt && !ctrl => {
+                    self.move_folder_cursor(if shift { -1 } else { 1 });
+                }
+                KeyCode::BackTab if !alt && !ctrl => self.move_folder_cursor(-1),
                 KeyCode::Char('p') if ctrl && !alt => self.move_folder_cursor(-1),
                 KeyCode::Char('n') if ctrl && !alt => self.move_folder_cursor(1),
                 KeyCode::Backspace => {
@@ -2964,29 +3352,44 @@ impl App {
         if self.online_url_picker.is_some() {
             let mut close = false;
             let mut import_urls: Option<Vec<String>> = None;
+            let mut edit_selection: Option<(String, String)> = None;
             if let Some(picker) = self.online_url_picker.as_mut() {
+                let single = picker.edit_key.is_some();
                 match key.code {
                     KeyCode::Esc => close = true,
                     KeyCode::Enter if !alt && !ctrl => {
                         let filtered = picker.filtered();
-                        let selected: Vec<usize> = if picker.marked.is_empty() {
-                            if filtered.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![filtered[picker.index.min(filtered.len() - 1)]]
+                        if single {
+                            if let Some(key) = picker.edit_key.clone() {
+                                if let Some(index) =
+                                    filtered.get(picker.index.min(filtered.len().saturating_sub(1)))
+                                {
+                                    if let Some(url) = picker.urls.get(*index).cloned() {
+                                        edit_selection = Some((key, url));
+                                    }
+                                }
                             }
                         } else {
-                            let mut indices: Vec<usize> = picker.marked.iter().copied().collect();
-                            indices.sort_unstable();
-                            indices
-                        };
-                        if !selected.is_empty() {
-                            import_urls = Some(
-                                selected
-                                    .into_iter()
-                                    .filter_map(|index| picker.urls.get(index).cloned())
-                                    .collect(),
-                            );
+                            let selected: Vec<usize> = if picker.marked.is_empty() {
+                                if filtered.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![filtered[picker.index.min(filtered.len() - 1)]]
+                                }
+                            } else {
+                                let mut indices: Vec<usize> =
+                                    picker.marked.iter().copied().collect();
+                                indices.sort_unstable();
+                                indices
+                            };
+                            if !selected.is_empty() {
+                                import_urls = Some(
+                                    selected
+                                        .into_iter()
+                                        .filter_map(|index| picker.urls.get(index).cloned())
+                                        .collect(),
+                                );
+                            }
                         }
                     }
                     KeyCode::Up if !alt && !ctrl => {
@@ -3005,7 +3408,7 @@ impl App {
                         let count = picker.filtered().len();
                         picker.move_cursor(1, count);
                     }
-                    KeyCode::Char(' ') if !alt && !ctrl => {
+                    KeyCode::Char(' ') if !alt && !ctrl && !single => {
                         let filtered = picker.filtered();
                         if !filtered.is_empty() {
                             let index = filtered[picker.index.min(filtered.len() - 1)];
@@ -3014,7 +3417,8 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Char('a') | KeyCode::Char('A') if ctrl && !alt => {
+                    KeyCode::Char(' ') if !alt && !ctrl && single => {}
+                    KeyCode::Char('a') | KeyCode::Char('A') if ctrl && !alt && !single => {
                         for index in picker.filtered() {
                             picker.marked.insert(index);
                         }
@@ -3038,6 +3442,10 @@ impl App {
                 self.online_url_picker = None;
                 self.status = "URL selection cancelled".to_string();
                 self.needs_clear = true;
+            } else if let Some((key, url)) = edit_selection {
+                self.online_url_picker = None;
+                self.needs_clear = true;
+                self.commit_clipboard_url(&key, &url);
             } else if let Some(urls) = import_urls {
                 self.online_url_picker = None;
                 self.needs_clear = true;
@@ -3248,6 +3656,7 @@ impl App {
                 '-' => self.change_rows(area, -1),
                 's' => self.start_scan(),
                 'I' => self.open_online_menu(),
+                'e' => self.open_edit_menu(),
                 'U' => self.open_download_popup(),
                 'M' => self.open_move_folder(),
                 'i' => self.open_info(),
@@ -5032,6 +5441,23 @@ fn shorten_for_display(text: &str, max_width: usize) -> String {
     }
     out.push_str("...");
     out
+}
+
+fn input_window(text: &str, cursor: usize, max_width: usize) -> (String, String) {
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    if max_width == 0 {
+        return (String::new(), String::new());
+    }
+    let capacity = max_width.saturating_sub(1);
+    let start = cursor
+        .saturating_sub(capacity / 2)
+        .min(chars.len().saturating_sub(capacity));
+    let end = (start + capacity).min(chars.len());
+    let cursor = cursor.min(end).max(start);
+    let before: String = chars[start..cursor].iter().collect();
+    let after: String = chars[cursor..end].iter().collect();
+    (before, after)
 }
 
 fn single_line_title(text: &str, max_width: usize) -> String {
