@@ -62,12 +62,13 @@ The release binary is =target/release/gallery=.
 - =Space= / =Shift+Space= :: mark one / mark all visible.
 - =Tab= :: toggle music mode; each mode keeps its own folder filter, selection, cursor, and playback state.
 - =a= in music mode :: append selection to the music playlist.
-- =p=, =0/9=, =,/.=, =Shift+arrows=, =r= :: pause, volume, seek, queue controls, and random playlist mode in music mode.
+- =p=, =0/9= or =-/+=, =,/.=, =Shift+arrows=, =Alt+j/k=, =Alt+0-9=, =r= :: pause, volume, seek, queue controls, queue scroll, jump to visible track by last digit, and random playlist mode in music mode.
+- =Alt++= / =Alt+-= :: more or fewer thumbnail rows.
 - =/= :: fuzzy folder search; add =!term= to hide matching subfolders and =!*= for direct videos only. Normal mode starts with =!xxx !music=; music mode defaults to the =music= folder.
 - =Alt+f= :: horizontal filter menu (toggle sort order, only URL, only local, missing local).
 - =s= :: scan the videos folder.
-- =Shift+i= / =Shift+u= :: import URLs / download online videos to =~/Videos= root (quality or audio-only).
-- =e= :: edit selected video title or URL.
+- =Shift+i= / =Shift+u= :: import URLs / download online videos to their assigned folder, or =~/Videos= root if unassigned (quality or audio-only).
+- =e= :: edit selected video title or URL; =Shift+e= :: create a manual video from title, URL, and/or thumbnail image path.
 - =Shift+m= :: move or assign selected records to a folder.
 - =y= / =Shift+y= :: copy current URL / local path to clipboard.
 - =d= / =Shift+d= :: hide current thumbnail / open delete menu.

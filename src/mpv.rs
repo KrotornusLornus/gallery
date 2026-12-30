@@ -378,6 +378,10 @@ impl MpvIpc {
         self.send_command(json!([command]))
     }
 
+    pub fn play_playlist_index(&mut self, index: usize) -> Result<()> {
+        self.send_command(json!(["set_property", "playlist-pos", index as i64]))
+    }
+
     pub fn move_track(&mut self, delta: i64) -> Result<bool> {
         let old = self.state.playlist_pos;
         let target = old + delta;
